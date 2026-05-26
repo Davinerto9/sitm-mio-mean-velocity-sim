@@ -1,25 +1,25 @@
 package co.sitm;
 
-import co.sitm.master.MasterCoordinator;
+import co.sitm.velocityProcessor.RouteVelocityProcessor;
 
 public class Main {
 
     public static void main(String[] args) throws Exception {
 
-        // Argumentos: ruta del CSV y número de workers (opcional, default 4)
+        // Argumentos: ruta del CSV de datagramas y ruta del CSV de rutas activas
         if (args.length < 1) {
-            System.err.println("Uso: java -jar sitm-mio-rf7.jar <ruta_csv> [num_workers]");
+            System.err.println("Uso: java -jar sitm-mio-rf7.jar <ruta_csv_datagramas> [ruta_csv_rutas]");
             System.exit(1);
         }
 
         String csvPath   = args[0];
-        int    numWorkers = args.length > 1
-                ? Integer.parseInt(args[1])
-                : Runtime.getRuntime().availableProcessors();
+        String routesPath = args.length > 1 ? args[1] : null;
 
-        System.out.printf("[MAIN] Archivo: %s | Workers: %d%n",
-                csvPath, numWorkers);
+        System.out.printf("[MAIN] Archivo Datagramas: %s%n", csvPath);
+        if (routesPath != null) {
+            System.out.printf("[MAIN] Archivo Rutas:      %s%n", routesPath);
+        }
 
-        new MasterCoordinator(csvPath, numWorkers).run();
+        new RouteVelocityProcessor(csvPath, routesPath).run();
     }
 }
