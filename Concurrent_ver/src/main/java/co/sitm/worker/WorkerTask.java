@@ -32,6 +32,7 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
 
     private final int                        workerId;
     private final ArrayBlockingQueue<String> queue;
+    private final Set<Integer>               activeRoutes;
 
     private final Map<RouteMonthKey, double[]> aggregation = new HashMap<>();
     // Estado por bus: {lat, lon, timestampMs, lineId} — se REUTILIZA el array
@@ -44,9 +45,10 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
     private long   lastTsMs    = 0L;
     private String lastYearMonth = null;
 
-    public WorkerTask(int workerId, ArrayBlockingQueue<String> queue) {
-        this.workerId = workerId;
-        this.queue    = queue;
+    public WorkerTask(int workerId, ArrayBlockingQueue<String> queue, Set<Integer> activeRoutes) {
+        this.workerId     = workerId;
+        this.queue        = queue;
+        this.activeRoutes = activeRoutes;
     }
 
     // ── Optimización 1: parseo manual de fecha ───────────────────────────────
@@ -85,12 +87,17 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
                 try {
                     int    busId   = Integer.parseInt(cols[COL_BUS_ID].trim());
                     int    lineId  = Integer.parseInt(cols[COL_LINE_ID].trim());
+
+                    // Filtro 1: ruta activa/asignada
+                    if (activeRoutes != null) {
+                        if (!activeRoutes.contains(lineId)) continue;
+                    } else if (lineId == -1) {
+                        continue;
+                    }
+
                     long   latRaw  = Long.parseLong(cols[COL_LATITUDE].trim());
                     long   lonRaw  = Long.parseLong(cols[COL_LONGITUDE].trim());
                     String dateStr = cols[COL_DATAGRAM_DATE].trim();
-
-                    // Filtro 1: ruta asignada
-                    if (lineId == -1) continue;
 
                     // Filtro 2: coordenadas válidas
                     if (latRaw == -1 || lonRaw == -1) continue;

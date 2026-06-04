@@ -26,11 +26,16 @@ public class MasterCoordinator {
     private static final int QUEUE_CAPACITY = 50_000;
 
     private final String csvPath;
+    private final String routesPath;
     private final int    numWorkers;
 
-    public MasterCoordinator(String csvPath, int numWorkers) {
+    private final Set<Integer>         activeRoutes = new HashSet<>();
+    private final Map<Integer, String> routeNames   = new HashMap<>();
+
+    public MasterCoordinator(String csvPath, int numWorkers, String routesPath) {
         this.csvPath    = csvPath;
         this.numWorkers = numWorkers;
+        this.routesPath = routesPath;
     }
 
     public void run() throws Exception {
@@ -39,6 +44,11 @@ public class MasterCoordinator {
         System.out.println(" SITM-MIO -- RF7 - Velocidad promedio por ruta");
         System.out.println("==============================================");
         System.out.printf("[MASTER] Archivo     : %s%n", csvPath);
+        if (routesPath != null) {
+            System.out.printf("[MASTER] Rutas Act.  : %s%n", routesPath);
+            loadActiveRoutes();
+            System.out.printf("[MASTER] Filtro      : %d rutas cargadas%n", activeRoutes.size());
+        }
         System.out.printf("[MASTER] Workers     : %,10d%n", numWorkers);
         System.out.printf("[MASTER] Cola/worker : %,10d lineas%n", QUEUE_CAPACITY);
         System.out.println("----------------------------------------------");
@@ -55,8 +65,10 @@ public class MasterCoordinator {
         // Lanzar workers — se bloquean en queue.take() hasta recibir datos
         ExecutorService pool = Executors.newFixedThreadPool(numWorkers);
         List<Future<Map<RouteMonthKey, double[]>>> futures = new ArrayList<>();
+        // Pasar el SET de rutas activas a cada worker (solo lectura, thread-safe)
+        Set<Integer> filterSet = routesPath != null ? activeRoutes : null;
         for (int i = 0; i < numWorkers; i++) {
-            futures.add(pool.submit(new WorkerTask(i, queues[i])));
+            futures.add(pool.submit(new WorkerTask(i, queues[i], filterSet)));
         }
 
         // ── Fase 1: Lectura única del archivo ──────────────────────────────
@@ -140,9 +152,9 @@ public class MasterCoordinator {
 
         // ── Resultados ────────────────────────────────────────────────────
         System.out.println("\n RF7 -- Velocidad promedio por ruta y mes\n");
-        System.out.printf("%-10s %-10s %-16s %-12s%n",
-                "lineId", "Mes", "Vel. prom (km/h)", "Segmentos");
-        System.out.println("-".repeat(50));
+        System.out.printf("%-10s %-15s %-10s %-16s %-12s%n",
+                "lineId", "Nombre", "Mes", "Vel. prom (km/h)", "Segmentos");
+        System.out.println("-".repeat(70));
 
         global.entrySet().stream()
                 .sorted(Comparator
@@ -152,8 +164,9 @@ public class MasterCoordinator {
                 .forEach(e -> {
                     double[] v = e.getValue();
                     double avgKmh = (v[0] / v[1]) * 3.6;
-                    System.out.printf("%-10d %-10s %-16.2f %,d%n",
-                            e.getKey().lineId, e.getKey().yearMonth,
+                    String name = routeNames.getOrDefault(e.getKey().lineId, "N/A");
+                    System.out.printf("%-10d %-15s %-10s %-16.2f %,d%n",
+                            e.getKey().lineId, name, e.getKey().yearMonth,
                             avgKmh, (long) v[1]);
                 });
 
@@ -161,8 +174,28 @@ public class MasterCoordinator {
         long totalSegmentos = global.values().stream()
                 .mapToLong(v -> (long) v[1]).sum();
         double segPorMs = (double) totalSegmentos / (tTotal - t0);
-        System.out.printf("[DIAG] Segmentos/ms    : %.2f%n", segPorMs);
+        System.out.printf("\n[DIAG] Segmentos/ms    : %.2f%n", segPorMs);
         System.out.printf("[DIAG] Lineas/ms       : %.2f%n", (double) linesRead / (tTotal - t0));
         System.out.printf("[DIAG] Workers config  : %d%n", numWorkers);
+    }
+
+    private void loadActiveRoutes() {
+        try (BufferedReader br = new BufferedReader(new FileReader(routesPath))) {
+            br.readLine(); // skip header
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split(",");
+                if (parts.length >= 3) {
+                    try {
+                        int id = Integer.parseInt(parts[0].replace("\"", ""));
+                        String name = parts[2].replace("\"", "");
+                        activeRoutes.add(id);
+                        routeNames.put(id, name);
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[MASTER] Error cargando rutas: " + e.getMessage());
+        }
     }
 }
