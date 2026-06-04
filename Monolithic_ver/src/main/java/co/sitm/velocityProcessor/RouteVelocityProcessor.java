@@ -139,6 +139,7 @@ public class RouteVelocityProcessor {
                 linesRead, errorLines, System.currentTimeMillis() - t0);
 
         exportResults();
+        startQueryCLI();
     }
 
     private void exportResults() throws IOException {
@@ -170,7 +171,114 @@ public class RouteVelocityProcessor {
                 pw.printf("%d,%s,%s,%.4f,%.0f%n", key.lineId, name, key.yearMonth, avg, val[1]);
             }
         }
+
+        exportMatrixCSV();
         System.out.println("[MONO] Reportes generados en carpeta /outputs");
+    }
+
+    private void exportMatrixCSV() throws IOException {
+        Set<String> allMonths = new TreeSet<>();
+        for (RouteMonthKey key : monthlyAggregation.keySet()) {
+            allMonths.add(key.yearMonth);
+        }
+
+        List<String> sortedMonths = new ArrayList<>(allMonths);
+
+        try (PrintWriter pw = new PrintWriter(new FileWriter("outputs/matriz_velocidad_rutas_meses.csv"))) {
+            // Header
+            pw.print("lineId,shortName");
+            for (String month : sortedMonths) {
+                pw.print("," + month);
+            }
+            pw.println();
+
+            // Rows
+            List<Integer> ids = new ArrayList<>(routeAggregation.keySet());
+            Collections.sort(ids);
+            for (Integer id : ids) {
+                String name = routeNames.getOrDefault(id, "ID " + id);
+                pw.print(id + "," + name);
+                for (String month : sortedMonths) {
+                    RouteMonthKey key = new RouteMonthKey(id, month);
+                    double[] val = monthlyAggregation.get(key);
+                    if (val != null) {
+                        double avg = (val[0] / val[1]) * 3.6;
+                        pw.printf(",%.4f", avg);
+                    } else {
+                        pw.print(",");
+                    }
+                }
+                pw.println();
+            }
+        }
+        System.out.println("[MONO] Matriz de rutas vs meses generada: outputs/matriz_velocidad_rutas_meses.csv");
+    }
+
+    private void startQueryCLI() {
+        System.out.println("\n--- MODO CONSULTA INTERACTIVA ---");
+        System.out.println("Escriba 'salir' para terminar.");
+        
+        Scanner sc = new Scanner(System.in);
+        while (true) {
+            System.out.print("\nIngrese nombre de ruta (ej: T31) o ID: ");
+            String input = sc.nextLine().trim();
+            if (input.equalsIgnoreCase("salir")) break;
+
+            if (input.isEmpty()) continue;
+
+            Integer lineId = null;
+            try {
+                lineId = Integer.parseInt(input);
+            } catch (NumberFormatException e) {
+                // Buscar por nombre
+                for (Map.Entry<Integer, String> entry : routeNames.entrySet()) {
+                    if (entry.getValue().equalsIgnoreCase(input)) {
+                        lineId = entry.getKey();
+                        break;
+                    }
+                }
+            }
+
+            if (lineId == null) {
+                System.out.println("Ruta no encontrada.");
+                continue;
+            }
+
+            final int finalLineId = lineId;
+            if (!routeAggregation.containsKey(finalLineId) && 
+                monthlyAggregation.keySet().stream().noneMatch(k -> k.lineId == finalLineId)) {
+                System.out.println("No hay datos para esta ruta.");
+                continue;
+            }
+
+            String name = routeNames.getOrDefault(finalLineId, "ID " + finalLineId);
+            double[] global = routeAggregation.get(finalLineId);
+            if (global != null) {
+                System.out.printf("Ruta: %s (ID: %d) | Velocidad Global: %.2f km/h (%d segmentos)%n", 
+                        name, finalLineId, (global[0]/global[1])*3.6, (int)global[1]);
+            }
+
+            System.out.print("Ingrese mes (YYYY-MM) o 'todos' para ver desglose mensual: ");
+            String mesInput = sc.nextLine().trim();
+            if (mesInput.equalsIgnoreCase("todos")) {
+                final int finalId = lineId;
+                monthlyAggregation.keySet().stream()
+                        .filter(k -> k.lineId == finalId)
+                        .sorted(Comparator.comparing(k -> k.yearMonth))
+                        .forEach(k -> {
+                            double[] v = monthlyAggregation.get(k);
+                            System.out.printf("  - %s: %.2f km/h (%d segmentos)%n", k.yearMonth, (v[0]/v[1])*3.6, (int)v[1]);
+                        });
+            } else if (!mesInput.isEmpty()) {
+                RouteMonthKey key = new RouteMonthKey(lineId, mesInput);
+                double[] val = monthlyAggregation.get(key);
+                if (val != null) {
+                    System.out.printf("  - %s: %.2f km/h (%d segmentos)%n", mesInput, (val[0]/val[1])*3.6, (int)val[1]);
+                } else {
+                    System.out.println("Sin datos para el mes " + mesInput);
+                }
+            }
+        }
     }
 
     private void loadActiveRoutes() {
