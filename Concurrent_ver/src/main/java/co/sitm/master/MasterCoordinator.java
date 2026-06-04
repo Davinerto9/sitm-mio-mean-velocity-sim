@@ -23,7 +23,8 @@ import java.util.concurrent.*;
  */
 public class MasterCoordinator {
 
-    private static final int QUEUE_CAPACITY = 50_000;
+    private static final int QUEUE_CAPACITY = 10_000; // Capacidad en lotes
+    private static final int BATCH_SIZE     = 1_000;  // Líneas por lote
 
     private final String csvPath;
     private final String routesPath;
@@ -50,82 +51,116 @@ public class MasterCoordinator {
             System.out.printf("[MASTER] Filtro      : %d rutas cargadas%n", activeRoutes.size());
         }
         System.out.printf("[MASTER] Workers     : %,10d%n", numWorkers);
-        System.out.printf("[MASTER] Cola/worker : %,10d lineas%n", QUEUE_CAPACITY);
+        System.out.printf("[MASTER] Batch Size  : %,10d lineas%n", BATCH_SIZE);
         System.out.println("----------------------------------------------");
 
         long t0 = System.currentTimeMillis();
 
-        // Crear una cola por worker
+        // Crear una cola por worker (ahora de listas/lotes)
         @SuppressWarnings("unchecked")
-        ArrayBlockingQueue<String>[] queues = new ArrayBlockingQueue[numWorkers];
+        ArrayBlockingQueue<List<String>>[] queues = new ArrayBlockingQueue[numWorkers];
         for (int i = 0; i < numWorkers; i++) {
             queues[i] = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
         }
 
-        // Lanzar workers — se bloquean en queue.take() hasta recibir datos
+        // Lotes actuales por cada worker
+        @SuppressWarnings("unchecked")
+        List<String>[] currentBatches = new ArrayList[numWorkers];
+        for (int i = 0; i < numWorkers; i++) {
+            currentBatches[i] = new ArrayList<>(BATCH_SIZE);
+        }
+
         ExecutorService pool = Executors.newFixedThreadPool(numWorkers);
         List<Future<Map<RouteMonthKey, double[]>>> futures = new ArrayList<>();
-        // Pasar el SET de rutas activas a cada worker (solo lectura, thread-safe)
         Set<Integer> filterSet = routesPath != null ? activeRoutes : null;
         for (int i = 0; i < numWorkers; i++) {
             futures.add(pool.submit(new WorkerTask(i, queues[i], filterSet)));
         }
 
-        // ── Fase 1: Lectura única del archivo ──────────────────────────────
         long linesRead   = 0;
         long linesRouted = 0;
 
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(
                         new FileInputStream(csvPath), StandardCharsets.UTF_8),
-                8 * 1024 * 1024)) { // buffer lectura 8MB
+                16 * 1024 * 1024)) { // 16MB buffer
 
             String line;
             while ((line = br.readLine()) != null) {
                 linesRead++;
                 if (line.isBlank()) continue;
 
-                // Extraer busId del último campo sin split completo
-                // Formato: col0,col1,...,col11 → busId es el último token
-                int lastComma = line.lastIndexOf(',');
-                if (lastComma < 0) continue;
+                // --- PRE-FILTRADO EFICIENTE EN EL MASTER ---
+                // Buscamos la 7ma coma (lineId) y la última coma (busId) manualmente
+                int commaCount = 0;
+                int lineIdStart = -1, lineIdEnd = -1;
+                int lastComma = -1;
 
-                try {
-                    int busId = Integer.parseInt(
-                            line.substring(lastComma + 1).trim());
-                    int slot  = Math.abs(busId % numWorkers);
-
-                    // put() bloquea si la cola está llena → backpressure natural
-                    queues[slot].put(line);
-                    linesRouted++;
-
-                } catch (NumberFormatException ignored) {
-                    // Header u otra línea sin busId numérico → descartar
+                for (int i = 0; i < line.length(); i++) {
+                    if (line.charAt(i) == ',') {
+                        commaCount++;
+                        if (commaCount == 7) lineIdStart = i + 1;
+                        else if (commaCount == 8) lineIdEnd = i;
+                        lastComma = i;
+                    }
                 }
 
-                // Progreso cada 5 millones de líneas (útil en archivo de 70GB)
+                if (lineIdStart == -1 || lineIdEnd == -1 || lastComma == -1) continue;
+
+                try {
+                    // Extraer lineId para filtrar ANTES de enviar al worker
+                    String lineIdStr = line.substring(lineIdStart, lineIdEnd).replace("\"", "").trim();
+                    int lineId = Integer.parseInt(lineIdStr);
+
+                    // Si hay filtro, solo pasan las del filtro. Si NO hay filtro, pasan todas (incluyendo -1)
+                    if (filterSet != null && !filterSet.contains(lineId)) continue;
+
+                    // Extraer busId para routing
+                    int busId = Integer.parseInt(line.substring(lastComma + 1).replace("\"", "").trim());
+                    int slot  = Math.abs(busId % numWorkers);
+
+                    currentBatches[slot].add(line);
+                    
+                    if (currentBatches[slot].size() >= BATCH_SIZE) {
+                        queues[slot].put(currentBatches[slot]);
+                        currentBatches[slot] = new ArrayList<>(BATCH_SIZE);
+                    }
+                    linesRouted++;
+
+                } catch (Exception ignored) {}
+
                 if (linesRead % 5_000_000 == 0) {
                     long elapsed = System.currentTimeMillis() - t0;
                     double mbPerSec = (linesRead * 120.0 / 1_000_000.0)
                             / (elapsed / 1000.0); // estimado ~120 B/línea
-                    System.out.printf("[MASTER] %,15d líneas leídas — %,15d ms  (~%.0f MB/s)%n",
-                            linesRead, elapsed, mbPerSec);
+                    System.out.printf("[MASTER] %,15d líneas leídas — %,15d ms — %,15d enviadas (~%.0f MB/s)%n",
+                            linesRead, elapsed, linesRouted, mbPerSec);
                 }
             }
         }
 
-        long tRead = System.currentTimeMillis();
-        System.out.printf("[MASTER]     Lectura    : %,15d líneas, %,15d enrutadas — %,15d ms%n",
-                linesRead, linesRouted, tRead - t0);
-
-        // ── Fase 2: Señal de fin a cada worker ────────────────────────────
-        for (ArrayBlockingQueue<String> q : queues) {
-            q.put(WorkerTask.EOF_SIGNAL);
+        // Enviar lotes restantes
+        for (int i = 0; i < numWorkers; i++) {
+            if (!currentBatches[i].isEmpty()) {
+                queues[i].put(currentBatches[i]);
+            }
         }
 
-        // ── Fase 3: Esperar a que todos los workers terminen ──────────────
+        long tRead = System.currentTimeMillis();
+        System.out.printf("[MASTER]     Lectura    : %,15d líneas, %,15d enviadas — %,15d ms%n",
+                linesRead, linesRouted, tRead - t0);
+
+        // Señal de fin
+        for (int i = 0; i < numWorkers; i++) {
+            List<String> eof = new ArrayList<>();
+            eof.add(WorkerTask.EOF_SIGNAL);
+            queues[i].put(eof);
+        }
+
         pool.shutdown();
         pool.awaitTermination(2, TimeUnit.HOURS);
+        
+        // ... (resto de la agregación igual)
 
         long tWorkers = System.currentTimeMillis();
         System.out.printf("[MASTER]     Workers    : completados — %,15d ms%n",
