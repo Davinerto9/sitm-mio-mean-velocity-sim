@@ -26,7 +26,10 @@ public final class RouteMonthKey {
 
     @Override
     public int hashCode() {
-        return Objects.hash(lineId, yearMonth);
+        // Optimización: hash manual para evitar el varargs de Objects.hash
+        int result = lineId;
+        result = 31 * result + (yearMonth != null ? yearMonth.hashCode() : 0);
+        return result;
     }
 
     @Override

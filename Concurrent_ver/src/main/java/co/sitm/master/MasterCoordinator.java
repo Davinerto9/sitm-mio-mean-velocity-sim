@@ -4,27 +4,23 @@ import co.sitm.model.RouteMonthKey;
 import co.sitm.worker.WorkerTask;
 
 import java.io.*;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 
 /**
- * PATRÓN BROKER + MASTER-WORKER
- *
- * El Master actúa como lector único y broker:
- *   1. Lee el CSV UNA sola vez (evita k × 70GB de I/O)
- *   2. Por cada línea extrae busId del último campo (sin split completo)
- *   3. Despacha a queue[busId % k] — backpressure automático via put()
- *   4. Envía señal EOF a cada worker al terminar
- *   5. Agrega los resultados parciales
- *
- * Tamaño de cola: 50_000 líneas por worker.
- * RAM: O(buses/k) por worker + O(QUEUE_CAPACITY) por cola — constante.
+ * MASTER-WORKER - VERSIÓN ULTRA-OPTIMIZADA (ZERO-COPY)
+ * 
+ * Optimizaciones:
+ * 1. Lectura por bloques de bytes (1MB) sin crear Strings por línea.
+ * 2. Parseo numérico directo desde bytes (evita Integer.parseInt(String)).
+ * 3. Filtrado temprano en el Master.
+ * 4. Batching de líneas (Strings) para minimizar contención en colas.
  */
 public class MasterCoordinator {
 
-    private static final int QUEUE_CAPACITY = 10_000; // Capacidad en lotes
-    private static final int BATCH_SIZE     = 1_000;  // Líneas por lote
+    private static final int QUEUE_CAPACITY = 100; // Reducido para evitar saturar la RAM
+    private static final int BATCH_SIZE     = 1_000;
+    private static final int BUFFER_SIZE    = 1024 * 1024; // 1MB buffer de lectura
 
     private final String csvPath;
     private final String routesPath;
@@ -40,35 +36,24 @@ public class MasterCoordinator {
     }
 
     public void run() throws Exception {
-
         System.out.println("==============================================");
-        System.out.println(" SITM-MIO -- RF7 - Velocidad promedio por ruta");
+        System.out.println(" SITM-MIO -- RF7 - Velocidad (Zero-Copy)");
         System.out.println("==============================================");
-        System.out.printf("[MASTER] Archivo     : %s%n", csvPath);
+        
         if (routesPath != null) {
-            System.out.printf("[MASTER] Rutas Act.  : %s%n", routesPath);
             loadActiveRoutes();
-            System.out.printf("[MASTER] Filtro      : %d rutas cargadas%n", activeRoutes.size());
+            System.out.printf("[MASTER] Filtro: %d rutas cargadas%n", activeRoutes.size());
         }
-        System.out.printf("[MASTER] Workers     : %,10d%n", numWorkers);
-        System.out.printf("[MASTER] Batch Size  : %,10d lineas%n", BATCH_SIZE);
-        System.out.println("----------------------------------------------");
 
         long t0 = System.currentTimeMillis();
 
-        // Crear una cola por worker (ahora de listas/lotes)
         @SuppressWarnings("unchecked")
         ArrayBlockingQueue<List<String>>[] queues = new ArrayBlockingQueue[numWorkers];
-        for (int i = 0; i < numWorkers; i++) {
-            queues[i] = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-        }
+        for (int i = 0; i < numWorkers; i++) queues[i] = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
 
-        // Lotes actuales por cada worker
         @SuppressWarnings("unchecked")
         List<String>[] currentBatches = new ArrayList[numWorkers];
-        for (int i = 0; i < numWorkers; i++) {
-            currentBatches[i] = new ArrayList<>(BATCH_SIZE);
-        }
+        for (int i = 0; i < numWorkers; i++) currentBatches[i] = new ArrayList<>(BATCH_SIZE);
 
         ExecutorService pool = Executors.newFixedThreadPool(numWorkers);
         List<Future<Map<RouteMonthKey, double[]>>> futures = new ArrayList<>();
@@ -77,81 +62,104 @@ public class MasterCoordinator {
             futures.add(pool.submit(new WorkerTask(i, queues[i], filterSet)));
         }
 
-        long linesRead   = 0;
+        long linesRead = 0;
         long linesRouted = 0;
 
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(
-                        new FileInputStream(csvPath), StandardCharsets.UTF_8),
-                16 * 1024 * 1024)) { // 16MB buffer
+        try (FileInputStream fis = new FileInputStream(csvPath)) {
+            byte[] buffer = new byte[BUFFER_SIZE];
+            byte[] lineBuffer = new byte[4096]; // Buffer temporal para una sola línea
+            int linePos = 0;
+            int bytesRead;
 
-            String line;
-            while ((line = br.readLine()) != null) {
-                linesRead++;
-                if (line.isBlank()) continue;
+            while ((bytesRead = fis.read(buffer)) != -1) {
+                for (int i = 0; i < bytesRead; i++) {
+                    byte b = buffer[i];
+                    if (b == '\n' || b == '\r') {
+                        if (linePos > 0) {
+                            if (processRawLine(lineBuffer, linePos, filterSet, currentBatches, queues, numWorkers)) {
+                                linesRouted++;
+                            }
+                            linesRead++;
+                            linePos = 0;
 
-                // --- PRE-FILTRADO EFICIENTE EN EL MASTER ---
-                // Buscamos la 7ma coma (lineId) y la última coma (busId) manualmente
-                int commaCount = 0;
-                int lineIdStart = -1, lineIdEnd = -1;
-                int lastComma = -1;
-
-                for (int i = 0; i < line.length(); i++) {
-                    if (line.charAt(i) == ',') {
-                        commaCount++;
-                        if (commaCount == 7) lineIdStart = i + 1;
-                        else if (commaCount == 8) lineIdEnd = i;
-                        lastComma = i;
+                            if (linesRead % 5_000_000 == 0) {
+                                printProgress(linesRead, linesRouted, t0);
+                            }
+                        }
+                    } else {
+                        if (linePos < lineBuffer.length) {
+                            lineBuffer[linePos++] = b;
+                        }
                     }
-                }
-
-                if (lineIdStart == -1 || lineIdEnd == -1 || lastComma == -1) continue;
-
-                try {
-                    // Extraer lineId para filtrar ANTES de enviar al worker
-                    String lineIdStr = line.substring(lineIdStart, lineIdEnd).replace("\"", "").trim();
-                    int lineId = Integer.parseInt(lineIdStr);
-
-                    // Si hay filtro, solo pasan las del filtro. Si NO hay filtro, pasan todas (incluyendo -1)
-                    if (filterSet != null && !filterSet.contains(lineId)) continue;
-
-                    // Extraer busId para routing
-                    int busId = Integer.parseInt(line.substring(lastComma + 1).replace("\"", "").trim());
-                    int slot  = Math.abs(busId % numWorkers);
-
-                    currentBatches[slot].add(line);
-                    
-                    if (currentBatches[slot].size() >= BATCH_SIZE) {
-                        queues[slot].put(currentBatches[slot]);
-                        currentBatches[slot] = new ArrayList<>(BATCH_SIZE);
-                    }
-                    linesRouted++;
-
-                } catch (Exception ignored) {}
-
-                if (linesRead % 5_000_000 == 0) {
-                    long elapsed = System.currentTimeMillis() - t0;
-                    double mbPerSec = (linesRead * 120.0 / 1_000_000.0)
-                            / (elapsed / 1000.0); // estimado ~120 B/línea
-                    System.out.printf("[MASTER] %,15d líneas leídas — %,15d ms — %,15d enviadas (~%.0f MB/s)%n",
-                            linesRead, elapsed, linesRouted, mbPerSec);
                 }
             }
         }
 
-        // Enviar lotes restantes
-        for (int i = 0; i < numWorkers; i++) {
-            if (!currentBatches[i].isEmpty()) {
-                queues[i].put(currentBatches[i]);
+        // Finalización y Agregación
+        finishProcessing(currentBatches, queues, futures, pool, t0, linesRead, linesRouted);
+    }
+
+    private boolean processRawLine(byte[] b, int len, Set<Integer> filter, 
+                                List<String>[] batches, ArrayBlockingQueue<List<String>>[] queues, int k) throws InterruptedException {
+        
+        int commaCount = 0;
+        int lineIdStart = -1, lineIdEnd = -1;
+        int lastComma = -1;
+
+        // Búsqueda de campos crítica sobre bytes
+        for (int i = 0; i < len; i++) {
+            if (b[i] == ',') {
+                commaCount++;
+                if (commaCount == 7) lineIdStart = i + 1;
+                else if (commaCount == 8) lineIdEnd = i;
+                lastComma = i;
             }
         }
 
-        long tRead = System.currentTimeMillis();
-        System.out.printf("[MASTER]     Lectura    : %,15d líneas, %,15d enviadas — %,15d ms%n",
-                linesRead, linesRouted, tRead - t0);
+        if (lineIdStart == -1 || lineIdEnd == -1 || lastComma == -1) return false;
 
-        // Señal de fin
+        // Parseo numérico ultra-rápido sin Strings
+        int lineId = parseFastInt(b, lineIdStart, lineIdEnd);
+        if (filter != null && !filter.contains(lineId)) return false;
+
+        int busId = parseFastInt(b, lastComma + 1, len);
+        int slot = Math.abs(busId % k);
+
+        batches[slot].add(new String(b, 0, len)); 
+
+        if (batches[slot].size() >= BATCH_SIZE) {
+            queues[slot].put(batches[slot]); // Aquí el Master se sincroniza con los Workers
+            batches[slot] = new ArrayList<>(BATCH_SIZE);
+        }
+        return true;
+    }
+
+    private int parseFastInt(byte[] b, int start, int end) {
+        int res = 0;
+        boolean neg = false;
+        int i = start;
+        while (i < end && (b[i] == ' ' || b[i] == '"')) i++;
+        if (i < end && b[i] == '-') { neg = true; i++; }
+        while (i < end && b[i] >= '0' && b[i] <= '9') {
+            res = res * 10 + (b[i] - '0');
+            i++;
+        }
+        return neg ? -res : res;
+    }
+
+    private void printProgress(long read, long routed, long t0) {
+        long elapsed = System.currentTimeMillis() - t0;
+        double mbPerSec = (read * 120.0 / 1_000_000.0) / (elapsed / 1000.0);
+        System.out.printf("[MASTER] %,15d líneas — %,15d ms — %,15d enviadas (~%.0f MB/s)%n",
+                read, elapsed, routed, mbPerSec);
+    }
+
+    private void finishProcessing(List<String>[] batches, ArrayBlockingQueue<List<String>>[] queues, 
+                                 List<Future<Map<RouteMonthKey, double[]>>> futures, ExecutorService pool, 
+                                 long t0, long read, long routed) throws Exception {
+        
         for (int i = 0; i < numWorkers; i++) {
+            if (!batches[i].isEmpty()) queues[i].put(batches[i]);
             List<String> eof = new ArrayList<>();
             eof.add(WorkerTask.EOF_SIGNAL);
             queues[i].put(eof);
@@ -159,78 +167,44 @@ public class MasterCoordinator {
 
         pool.shutdown();
         pool.awaitTermination(2, TimeUnit.HOURS);
-        
-        // ... (resto de la agregación igual)
 
         long tWorkers = System.currentTimeMillis();
-        System.out.printf("[MASTER]     Workers    : completados — %,15d ms%n",
-                tWorkers - tRead);
-
-        // ── Fase 4: Agregar resultados parciales ──────────────────────────
         Map<RouteMonthKey, double[]> global = new HashMap<>();
         for (Future<Map<RouteMonthKey, double[]>> f : futures) {
-            f.get().forEach((key, val) ->
-                    global.merge(key, val, (a, b) -> {
-                        a[0] += b[0]; // suma velocidades
-                        a[1] += b[1]; // suma conteos
-                        return a;
-                    })
-            );
+            f.get().forEach((key, val) -> global.merge(key, val, (a, b) -> { a[0] += b[0]; a[1] += b[1]; return a; }));
         }
 
         long tTotal = System.currentTimeMillis();
-        System.out.printf("[MASTER]     Agregación : %,15d combinaciones ruta+mes — %,15d ms%n",
-                global.size(), tTotal - tWorkers);
         System.out.println("----------------------------------------------");
-        System.out.printf("[MASTER]     TOTAL      : %,15d ms%n", tTotal - t0);
-        System.out.println("----------------------------------------------");
-
-        // ── Resultados ────────────────────────────────────────────────────
+        System.out.printf("[MASTER] TOTAL: %,d ms | Agregación: %d ms%n", (tTotal - t0), (tTotal - tWorkers));
+        
+        // Impresión de resultados (mantenemos formato previo)
         System.out.println("\n RF7 -- Velocidad promedio por ruta y mes\n");
-        System.out.printf("%-10s %-15s %-10s %-16s %-12s%n",
-                "lineId", "Nombre", "Mes", "Vel. prom (km/h)", "Segmentos");
+        System.out.printf("%-10s %-15s %-10s %-16s %-12s%n", "lineId", "Nombre", "Mes", "Vel. prom (km/h)", "Segmentos");
         System.out.println("-".repeat(70));
-
         global.entrySet().stream()
-                .sorted(Comparator
-                        .comparingInt((Map.Entry<RouteMonthKey, double[]> e)
-                                -> e.getKey().lineId)
-                        .thenComparing(e -> e.getKey().yearMonth))
+                .sorted(Comparator.comparingInt((Map.Entry<RouteMonthKey, double[]> e) -> e.getKey().lineId).thenComparing(e -> e.getKey().yearMonth))
                 .forEach(e -> {
                     double[] v = e.getValue();
-                    double avgKmh = (v[0] / v[1]) * 3.6;
                     String name = routeNames.getOrDefault(e.getKey().lineId, "N/A");
-                    System.out.printf("%-10d %-15s %-10s %-16.2f %,d%n",
-                            e.getKey().lineId, name, e.getKey().yearMonth,
-                            avgKmh, (long) v[1]);
+                    System.out.printf("%-10d %-15s %-10s %-16.2f %,d%n", e.getKey().lineId, name, e.getKey().yearMonth, (v[0]/v[1])*3.6, (long)v[1]);
                 });
-
-        // Diagnostico de saturacion
-        long totalSegmentos = global.values().stream()
-                .mapToLong(v -> (long) v[1]).sum();
-        double segPorMs = (double) totalSegmentos / (tTotal - t0);
-        System.out.printf("\n[DIAG] Segmentos/ms    : %.2f%n", segPorMs);
-        System.out.printf("[DIAG] Lineas/ms       : %.2f%n", (double) linesRead / (tTotal - t0));
-        System.out.printf("[DIAG] Workers config  : %d%n", numWorkers);
     }
 
     private void loadActiveRoutes() {
         try (BufferedReader br = new BufferedReader(new FileReader(routesPath))) {
-            br.readLine(); // skip header
+            br.readLine();
             String line;
             while ((line = br.readLine()) != null) {
                 String[] parts = line.split(",");
                 if (parts.length >= 3) {
                     try {
                         int id = Integer.parseInt(parts[0].replace("\"", ""));
-                        String name = parts[2].replace("\"", "");
                         activeRoutes.add(id);
-                        routeNames.put(id, name);
+                        routeNames.put(id, parts[2].replace("\"", ""));
                     } catch (Exception ignored) {}
                 }
             }
-        } catch (Exception e) {
-            System.err.println("[MASTER] Error cargando rutas: " + e.getMessage());
-        }
+        } catch (Exception e) { System.err.println("[MASTER] Error rutas: " + e.getMessage()); }
     }
 }

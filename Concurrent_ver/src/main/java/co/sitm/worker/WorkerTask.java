@@ -10,32 +10,25 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 
 /**
- * PATRÓN BROKER + MASTER-WORKER — versión optimizada
+ * PATRÓN BROKER + MASTER-WORKER — versión ULTRA-optimizada
  *
  * Optimizaciones aplicadas:
- *  1. Parseo manual de fecha — elimina SimpleDateFormat y objetos Date
- *  2. Caché de último timestamp — evita re-parsear fechas repetidas
- *  3. Reutilización de double[] en lastState — elimina new double[] por línea
- *
- * Señal de fin: línea centinela "##EOF##"
- * RAM: O(buses_asignados) — solo guarda lastState, no líneas.
+ *  1. Eliminación de split(",") — usa búsqueda manual de comas.
+ *  2. Parseo numérico rápido directo desde String.
+ *  3. Comparación de fechas con regionMatches para evitar Strings.
+ *  4. Pre-dimensionamiento de HashMaps para evitar rehash.
  */
 public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
 
     public static final String EOF_SIGNAL = "##EOF##";
 
-    private static final int COL_LATITUDE      = 4;
-    private static final int COL_LONGITUDE     = 5;
-    private static final int COL_LINE_ID       = 7;
-    private static final int COL_DATAGRAM_DATE = 10;
-    private static final int COL_BUS_ID        = 11;
-
     private final int                               workerId;
     private final ArrayBlockingQueue<List<String>> queue;
     private final Set<Integer>                      activeRoutes;
 
-    private final Map<RouteMonthKey, double[]> aggregation = new HashMap<>();
-    private final Map<Integer, double[]>       lastState   = new HashMap<>();
+    // Pre-dimensionar mapas para reducir presión del GC
+    private final Map<RouteMonthKey, double[]> aggregation = new HashMap<>(4096);
+    private final Map<Integer, double[]>       lastState   = new HashMap<>(10000);
 
     private String lastDateStr = null;
     private long   lastTsMs    = 0L;
@@ -51,6 +44,7 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
     public Map<RouteMonthKey, double[]> call() {
         long processed = 0;
         long tStart    = System.currentTimeMillis();
+        int[] commaOffsets = new int[14];
 
         while (true) {
             try {
@@ -58,22 +52,29 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
                 if (batch.size() == 1 && EOF_SIGNAL.equals(batch.get(0))) break;
 
                 for (String line : batch) {
-                    if (line.isBlank()) continue;
-                    String[] cols = line.split(",", 13);
-                    if (cols.length < 12) continue;
+                    if (line.isEmpty()) continue;
+                    
+                    int len = line.length();
+                    int cCount = 0;
+                    commaOffsets[0] = -1;
+                    for (int i = 0; i < len && cCount < 13; i++) {
+                        if (line.charAt(i) == ',') {
+                            commaOffsets[++cCount] = i;
+                        }
+                    }
+                    if (cCount < 11) continue;
+                    commaOffsets[cCount + 1] = len;
 
                     try {
-                        // Limpieza mínima para velocidad
-                        String lineRaw = cols[COL_LINE_ID];
-                        int lineId = Integer.parseInt(lineRaw.replace("\"", "").trim());
-                        
-                        // Respetar el filtro del Master
+                        int lineId = parseFastInt(line, commaOffsets[7] + 1, commaOffsets[8]);
                         if (activeRoutes != null && !activeRoutes.contains(lineId)) continue;
 
-                        int busId = Integer.parseInt(cols[COL_BUS_ID].replace("\"", "").trim());
-                        long latRaw = Long.parseLong(cols[COL_LATITUDE]);
-                        long lonRaw = Long.parseLong(cols[COL_LONGITUDE]);
-                        String dateStr = cols[COL_DATAGRAM_DATE].replace("\"", "").trim();
+                        int busId   = parseFastInt(line, commaOffsets[11] + 1, len);
+                        long latRaw = parseFastLong(line, commaOffsets[4] + 1, commaOffsets[5]);
+                        long lonRaw = parseFastLong(line, commaOffsets[5] + 1, commaOffsets[6]);
+                        
+                        int dStart = commaOffsets[10] + 1;
+                        int dEnd   = commaOffsets[11];
 
                         if (latRaw == -1 || lonRaw == -1) continue;
                         double lat = latRaw / GeoConstants.COORD_SCALE;
@@ -81,10 +82,13 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
 
                         long tsMs;
                         String yearMonth;
-                        if (dateStr.equals(lastDateStr)) {
+                        
+                        if (lastDateStr != null && lastDateStr.length() == (dEnd - dStart) 
+                            && line.regionMatches(dStart, lastDateStr, 0, lastDateStr.length())) {
                             tsMs = lastTsMs;
                             yearMonth = lastYearMonth;
                         } else {
+                            String dateStr = line.substring(dStart, dEnd).replace("\"", "").trim();
                             tsMs = parseEpochMs(dateStr);
                             yearMonth = dateStr.substring(0, 7);
                             lastDateStr = dateStr;
@@ -124,8 +128,33 @@ public class WorkerTask implements Callable<Map<RouteMonthKey, double[]>> {
         return aggregation;
     }
 
+    private static int parseFastInt(String s, int start, int end) {
+        int res = 0;
+        boolean neg = false;
+        int i = start;
+        while (i < end && (s.charAt(i) == ' ' || s.charAt(i) == '"')) i++;
+        if (i < end && s.charAt(i) == '-') { neg = true; i++; }
+        while (i < end && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+            res = res * 10 + (s.charAt(i) - '0');
+            i++;
+        }
+        return neg ? -res : res;
+    }
+
+    private static long parseFastLong(String s, int start, int end) {
+        long res = 0;
+        boolean neg = false;
+        int i = start;
+        while (i < end && (s.charAt(i) == ' ' || s.charAt(i) == '"')) i++;
+        if (i < end && s.charAt(i) == '-') { neg = true; i++; }
+        while (i < end && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+            res = res * 10 + (s.charAt(i) - '0');
+            i++;
+        }
+        return neg ? -res : res;
+    }
+
     private static long parseEpochMs(String s) {
-        // "2019-05-27 20:14:43"
         try {
             int year  = Integer.parseInt(s.substring(0, 4));
             int month = Integer.parseInt(s.substring(5, 7));
