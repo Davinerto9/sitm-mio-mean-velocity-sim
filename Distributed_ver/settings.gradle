@@ -6,4 +6,4 @@
  */
 
 rootProject.name = 'Distributed_ver'
-include('mio-velocity','master','worker')
+include('slice','bus-simulator','data-center','spd','cco')
