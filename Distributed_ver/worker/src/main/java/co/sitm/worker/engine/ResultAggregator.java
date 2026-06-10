@@ -1,7 +1,6 @@
 package co.sitm.worker.engine;
 
 import MIO.RouteMonthStats;
-import co.sitm.model.RouteMonthKey;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -19,9 +18,9 @@ public final class ResultAggregator {
         Map<String, RouteMonthStats> finalResults = new HashMap<>(8192);
 
         for (IndependentComputationTask task : tasks) {
-            for (Map.Entry<RouteMonthKey, double[]> entry : task.getResults().entrySet()) {
+            for (Map.Entry<String, double[]> entry : task.getAggregationResults().entrySet()) {
                 
-                String key = entry.getKey().lineId + "_" + entry.getKey().yearMonth;
+                String key = entry.getKey();
                 double[] values = entry.getValue();
 
                 RouteMonthStats stats = finalResults.computeIfAbsent(

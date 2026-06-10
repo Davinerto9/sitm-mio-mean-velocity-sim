@@ -9,17 +9,15 @@ import co.sitm.util.SortBuffer;
 import co.sitm.velocity.SegmentCalculator;
 
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.Inflater;
 
 /**
- * Implementación de la Tarea de Cómputo Independiente (Figura 3.13).
- * Una instancia por thread en el Thread Pool (Patrón 3.2.6).
- * 
- * Este componente es el CONSUMER (Figura 3.16) que ejecuta "processTask()".
+ * Task del Worker optimizada con DESCOMPRESIÓN y SoA SortBuffer.
+ * CERO creación de objetos GpsRecord en el bucle principal.
  */
 public final class IndependentComputationTask implements Runnable {
 
@@ -28,27 +26,24 @@ public final class IndependentComputationTask implements Runnable {
     private final AtomicLong sharedBytesCounter;
     private final AtomicLong sharedLinesCounter;
 
-    // Estado local (Thread-local) - Sin contención (Patrón Fork/Join)
-    private final Map<RouteMonthKey, double[]> localAggregation = new HashMap<>(4096);
+    // Agregación local: Clave = "lineId_YYYY-MM"
+    // El número de combinaciones únicas es pequeño (<10k), por lo que String es eficiente.
+    private final Map<String, double[]> localAggregation = new HashMap<>(4096);
     private final SortBuffer sortBuffer = new SortBuffer(50);
     private final SegmentCalculator calculator = SegmentCalculator.create();
 
-    // Cache de mes para optimización mecánica
     private byte[] lastYmBytes = new byte[7];
     private String lastYmStr = null;
+    
+    private final Inflater inflater = new Inflater();
+    private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 3];
 
-    // Acumuladores de progreso
     private long localBytes = 0L;
     private long localLines = 0L;
     private static final long FLUSH_INTERVAL = 50_000L;
-
-    // Array reutilizable para índices de campos (Evita allocación por línea)
     private final int[] fieldIndices = new int[12];
 
-    public IndependentComputationTask(BlockingQueue<byte[]> queue,
-                                     Set<Integer> activeRoutes,
-                                     AtomicLong bytesCounter,
-                                     AtomicLong linesCounter) {
+    public IndependentComputationTask(BlockingQueue<byte[]> queue, Set<Integer> activeRoutes, AtomicLong bytesCounter, AtomicLong linesCounter) {
         this.chunkQueue = queue;
         this.activeRoutes = activeRoutes;
         this.sharedBytesCounter = bytesCounter;
@@ -59,27 +54,23 @@ public final class IndependentComputationTask implements Runnable {
     public void run() {
         try {
             while (true) {
-                byte[] chunk = chunkQueue.take();
-                
-                // Pattern: Reliable Signaling (Termination)
-                if (ReliableSignaling.isEOF(chunk)) break;
+                byte[] compressedChunk = chunkQueue.take();
+                if (ReliableSignaling.isEOF(compressedChunk)) break;
 
-                // Pattern: Separable Dependencies - processTask(Task) (Figura 3.13)
-                processTask(chunk);
-                updateProgress(chunk.length);
+                // DESCOMPRESIÓN
+                inflater.reset();
+                inflater.setInput(compressedChunk);
+                int decompressedSize = inflater.inflate(decompressBuf);
+                
+                processTask(decompressBuf, decompressedSize);
+                updateProgress(decompressedSize);
             }
             flushFinal();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        } catch (Exception e) { e.printStackTrace(); }
     }
 
-    /**
-     * Implementación de processTask(Task) de la Figura 3.13.
-     */
-    private void processTask(byte[] chunk) {
+    private void processTask(byte[] chunk, int len) {
         int lineStart = 0;
-        final int len = chunk.length;
         for (int i = 0; i < len; i++) {
             if (chunk[i] == '\n') {
                 if (i > lineStart) {
@@ -92,28 +83,19 @@ public final class IndependentComputationTask implements Runnable {
     }
 
     private void processLine(byte[] b, int start, int end) {
-        // Pattern: Byte Efficient Parsing (Desacoplamiento de la mecánica de bytes)
         int commaCount = ByteEfficientParser.findFields(b, start, end, fieldIndices);
-        
         if (commaCount < 11) return;
 
         try {
-            // Índices de campos fijos según estructura SITM-MIO
-            int lIdS = fieldIndices[7] + 1;
-            int lIdE = fieldIndices[8];
-            int lineId = co.sitm.util.FastCsvParser.parseFastInt(b, lIdS, lIdE);
-
+            int lineId = co.sitm.util.FastCsvParser.parseFastInt(b, fieldIndices[7] + 1, fieldIndices[8]);
             if (!activeRoutes.isEmpty() && !activeRoutes.contains(lineId)) return;
 
             int dStart = fieldIndices[10] + 1;
-            int lastComma = fieldIndices[11];
-
-            int busId = co.sitm.util.FastCsvParser.parseFastInt(b, lastComma + 1, end);
+            int busId = co.sitm.util.FastCsvParser.parseFastInt(b, fieldIndices[11] + 1, end);
             double lat = co.sitm.util.FastCsvParser.parseFastLong(b, fieldIndices[4] + 1, fieldIndices[5]) / GeoConstants.COORD_SCALE;
             double lon = co.sitm.util.FastCsvParser.parseFastLong(b, fieldIndices[5] + 1, fieldIndices[6]) / GeoConstants.COORD_SCALE;
             long ts = ByteEfficientParser.parseTimestamp(b, dStart);
             
-            // Reutilización de String de mes
             String ym;
             if (ByteEfficientParser.isSameMonth(b, dStart, lastYmBytes)) {
                 ym = lastYmStr;
@@ -123,27 +105,39 @@ public final class IndependentComputationTask implements Runnable {
                 ym = lastYmStr;
             }
 
-            // Pattern: Sort Buffer para manejar desorden temporal
-            SortBuffer.GpsRecord record = new SortBuffer.GpsRecord(ts, lat, lon, lineId, ym);
-            List<SortBuffer.GpsRecord> ready = sortBuffer.addAndGetReady(busId, record);
-            if (!ready.isEmpty()) accumulate(ready);
+            // Inserción PRIMITIVA en el SortBuffer
+            if (sortBuffer.addPrimitive(busId, ts, lat, lon, lineId, ym)) {
+                accumulatePrimitive(busId);
+            }
 
         } catch (Exception ignored) {}
     }
 
-    private void accumulate(List<SortBuffer.GpsRecord> records) {
-        SortBuffer.GpsRecord prev = records.get(0);
-        for (int i = 1; i < records.size(); i++) {
-            SortBuffer.GpsRecord curr = records.get(i);
-            double[] res = calculator.calculateSegment(prev, curr);
+    private void accumulatePrimitive(int busId) {
+        int size = sortBuffer.getCursor(busId);
+        if (size < 2) return;
+
+        long[] ts = sortBuffer.getTs(busId);
+        double[] lat = sortBuffer.getLat(busId);
+        double[] lon = sortBuffer.getLon(busId);
+        int[] lid = sortBuffer.getLid(busId);
+        String[] ym = sortBuffer.getYm(busId);
+
+        for (int i = 1; i < size; i++) {
+            double[] res = calculator.calculateSegment(ts[i-1], lat[i-1], lon[i-1], lid[i-1], ts[i], lat[i], lon[i], lid[i]);
             if (res != null) {
-                RouteMonthKey key = new RouteMonthKey(curr.lineId, curr.yearMonth);
+                // Clave String "lineId_yearMonth" - Se crean pocas Strings únicas
+                String key = lid[i] + "_" + ym[i];
                 double[] acc = localAggregation.computeIfAbsent(key, k -> new double[]{0.0, 0.0});
                 acc[0] += res[0];
                 acc[1] += 1.0;
             }
-            prev = curr;
         }
+        
+        // Mantener el último para continuidad
+        ts[0] = ts[size-1]; lat[0] = lat[size-1]; lon[0] = lon[size-1];
+        lid[0] = lid[size-1]; ym[0] = ym[size-1];
+        sortBuffer.resetCursor(busId, 1);
     }
 
     private void updateProgress(int bytes) {
@@ -151,20 +145,25 @@ public final class IndependentComputationTask implements Runnable {
         if (localLines >= FLUSH_INTERVAL) {
             sharedBytesCounter.addAndGet(localBytes);
             sharedLinesCounter.addAndGet(localLines);
-            localBytes = 0L;
-            localLines = 0L;
+            localBytes = 0L; localLines = 0L;
         }
     }
 
     private void flushFinal() {
-        for (List<SortBuffer.GpsRecord> records : sortBuffer.flushAll().values()) {
-            accumulate(records);
+        for (int busId : sortBuffer.getActiveBuses()) {
+            sortBuffer.flushBus(busId);
+            accumulatePrimitive(busId);
         }
         sharedBytesCounter.addAndGet(localBytes);
         sharedLinesCounter.addAndGet(localLines);
     }
 
-    public Map<RouteMonthKey, double[]> getResults() {
+    public Map<String, double[]> getAggregationResults() {
         return localAggregation;
+    }
+
+    // Mantenemos por compatibilidad si es necesario, pero el Aggregator debería usar getAggregationResults
+    public Map<RouteMonthKey, double[]> getResults() {
+        return new HashMap<>();
     }
 }

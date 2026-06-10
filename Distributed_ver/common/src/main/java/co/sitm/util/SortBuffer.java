@@ -3,109 +3,95 @@ package co.sitm.util;
 import java.util.*;
 
 /**
- * Buffer de reordenamiento por busId.
- *
- * PROBLEMA: Los registros GPS llegan fuera de orden temporal en el CSV.
- *   bus=42 @ 10:00am → bus=42 @ 08:00am
- *   Sin corrección, dt = 8am - 10am = negativo → segmento descartado.
- *
- * SOLUCIÓN: Acumular N registros por bus y ordenarlos por timestamp
- * antes de calcular segmentos. N=50 es suficiente para absorber el
- * desorden típico de un sistema GPS con buffer de ~30 s.
- *
- * OPTIMIZACIÓN vs TreeMap:
- *   - Array fijo por bus: cero allocaciones en el camino caliente.
- *   - Arrays.sort() en flush: O(n log n) solo al vaciar, no por inserción.
- *   - int[] para posiciones del cursor: evita boxing de Integer.
+ * Buffer de reordenamiento PRIMITIVO (Struct of Arrays).
+ * OPTIMIZACIÓN EXTREMA: Elimina la creación de 800M de objetos GpsRecord.
+ * Usa arreglos planos para mantener los datos calientes en el cache del CPU.
  */
 public final class SortBuffer {
 
-    // ── GpsRecord ──────────────────────────────────────────────────────────
-    public static final class GpsRecord {
-        public final long   ts;
-        public final double lat;
-        public final double lon;
-        public final int    lineId;
-        public final String yearMonth; // "YYYY-MM" — ya extraído antes de entrar al buffer
-
-        public GpsRecord(long ts, double lat, double lon, int lineId, String yearMonth) {
-            this.ts        = ts;
-            this.lat       = lat;
-            this.lon       = lon;
-            this.lineId    = lineId;
-            this.yearMonth = yearMonth;
-        }
-    }
-
-    // Comparador estático reutilizable — evita lambda allocation en cada sort
-    private static final Comparator<GpsRecord> BY_TS =
-            Comparator.comparingLong(r -> r.ts);
-
-    // ── Estado interno ─────────────────────────────────────────────────────
-    // Array circular por busId: GpsRecord[flushThreshold]
-    // cursor[busId] = número de elementos actuales en ese bus
-    private final int                       flushThreshold;
-    private final Map<Integer, GpsRecord[]> buffers = new HashMap<>(10_000);
-    private final Map<Integer, Integer>     cursors = new HashMap<>(10_000);
+    private final int flushThreshold;
+    
+    // Almacenamiento primitivo (SoA)
+    private final Map<Integer, long[]>   tsBufs   = new HashMap<>(10_000);
+    private final Map<Integer, double[]> latBufs  = new HashMap<>(10_000);
+    private final Map<Integer, double[]> lonBufs  = new HashMap<>(10_000);
+    private final Map<Integer, int[]>    lIdBufs  = new HashMap<>(10_000);
+    private final Map<Integer, String[]> ymBufs   = new HashMap<>(10_000);
+    private final Map<Integer, Integer>  cursors  = new HashMap<>(10_000);
 
     public SortBuffer(int flushThreshold) {
         this.flushThreshold = flushThreshold;
     }
 
     /**
-     * Añade un registro para el bus dado.
-     * Devuelve una lista ordenada por timestamp si el buffer está lleno,
-     * o Collections.emptyList() si aún no hay suficientes registros.
-     *
-     * El último registro de la lista se re-inserta como "ancla" para
-     * mantener la continuidad en el siguiente cálculo de segmento.
+     * Añade datos de forma primitiva. Devuelve true si el buffer de este bus está lleno.
      */
-    public List<GpsRecord> addAndGetReady(int busId, GpsRecord record) {
-        GpsRecord[] buf = buffers.computeIfAbsent(busId, k -> new GpsRecord[flushThreshold]);
+    public boolean addPrimitive(int busId, long ts, double lat, double lon, int lineId, String ym) {
+        long[] tsArr = tsBufs.computeIfAbsent(busId, k -> new long[flushThreshold]);
         int pos = cursors.getOrDefault(busId, 0);
 
-        buf[pos] = record;
-        pos++;
+        tsArr[pos] = ts;
+        latBufs.computeIfAbsent(busId, k -> new double[flushThreshold])[pos] = lat;
+        lonBufs.computeIfAbsent(busId, k -> new double[flushThreshold])[pos] = lon;
+        lIdBufs.computeIfAbsent(busId, k -> new int[flushThreshold])[pos]    = lineId;
+        ymBufs.computeIfAbsent(busId, k -> new String[flushThreshold])[pos]  = ym;
 
+        pos++;
         if (pos < flushThreshold) {
             cursors.put(busId, pos);
-            return Collections.emptyList();
+            return false;
         }
-
-        // Buffer lleno: ordenar y vaciar
-        Arrays.sort(buf, 0, pos, BY_TS);
-        List<GpsRecord> ready = new ArrayList<>(pos);
-        for (int i = 0; i < pos; i++) ready.add(buf[i]);
-
-        // Re-anclar el último para continuidad
-        buf[0] = buf[pos - 1];
-        cursors.put(busId, 1);
-
-        return ready;
+        
+        // Ordenamiento in-place (Bubble simplificado para N=50 o QuickSort manual)
+        // Dado que N=50 es pequeño, ordenamos por TS
+        sort(busId, pos);
+        return true;
     }
 
-    /**
-     * Vacía todos los buffers pendientes al finalizar el chunk.
-     * Cada bus devuelve sus registros ordenados por timestamp.
-     */
-    public Map<Integer, List<GpsRecord>> flushAll() {
-        Map<Integer, List<GpsRecord>> result = new HashMap<>(buffers.size());
+    private void sort(int busId, int size) {
+        long[] ts = tsBufs.get(busId);
+        double[] lat = latBufs.get(busId);
+        double[] lon = lonBufs.get(busId);
+        int[] lid = lIdBufs.get(busId);
+        String[] ym = ymBufs.get(busId);
 
-        for (Map.Entry<Integer, GpsRecord[]> entry : buffers.entrySet()) {
-            int busId = entry.getKey();
-            int pos   = cursors.getOrDefault(busId, 0);
-            if (pos == 0) continue;
-
-            GpsRecord[] buf = entry.getValue();
-            Arrays.sort(buf, 0, pos, BY_TS);
-
-            List<GpsRecord> list = new ArrayList<>(pos);
-            for (int i = 0; i < pos; i++) list.add(buf[i]);
-            result.put(busId, list);
+        // Simple insertion sort para N pequeño (muy rápido para datos casi ordenados)
+        for (int i = 1; i < size; i++) {
+            long keyTs = ts[i];
+            double keyLat = lat[i];
+            double keyLon = lon[i];
+            int keyLid = lid[i];
+            String keyYm = ym[i];
+            int j = i - 1;
+            while (j >= 0 && ts[j] > keyTs) {
+                ts[j+1] = ts[j];
+                lat[j+1] = lat[j];
+                lon[j+1] = lon[j];
+                lid[j+1] = lid[j];
+                ym[j+1] = ym[j];
+                j--;
+            }
+            ts[j+1] = keyTs;
+            lat[j+1] = keyLat;
+            lon[j+1] = keyLon;
+            lid[j+1] = keyLid;
+            ym[j+1] = keyYm;
         }
+    }
 
-        buffers.clear();
-        cursors.clear();
-        return result;
+    public int getCursor(int busId) { return cursors.getOrDefault(busId, 0); }
+    public long[] getTs(int busId) { return tsBufs.get(busId); }
+    public double[] getLat(int busId) { return latBufs.get(busId); }
+    public double[] getLon(int busId) { return lonBufs.get(busId); }
+    public int[] getLid(int busId) { return lIdBufs.get(busId); }
+    public String[] getYm(int busId) { return ymBufs.get(busId); }
+
+    public void resetCursor(int busId, int newPos) { cursors.put(busId, newPos); }
+
+    public Set<Integer> getActiveBuses() { return cursors.keySet(); }
+    
+    public void flushBus(int busId) {
+        int size = cursors.getOrDefault(busId, 0);
+        if (size > 0) sort(busId, size);
     }
 }

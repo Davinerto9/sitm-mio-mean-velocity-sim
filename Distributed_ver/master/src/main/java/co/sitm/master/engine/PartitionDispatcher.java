@@ -10,19 +10,18 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Implementación optimizada del Dispatcher de Particiones.
- * Usa buffers preallocados con gestión manual de cursores para evitar copias innecesarias.
+ * Dispatcher Optimizado: Vuelve a la velocidad de disco pura.
+ * Delega la compresión a los hilos de red para no bloquear la lectura.
  */
 public class PartitionDispatcher {
 
     private static final int BUFFER_MARGIN = 8192;
-    private static final int READ_BUFFER   = 4 * 1024 * 1024; // 4MB lectura disco
+    private static final int READ_BUFFER   = 4 * 1024 * 1024;
 
     private final String               csvPath;
     private final int                  numWorkers;
     private final BlockingQueue<byte[]>[] workerQueues;
 
-    // Buffers preallocados — cero toByteArray() en el camino caliente
     private final byte[][] chunkBuffers;
     private final int[]    chunkCursors;
 
@@ -34,9 +33,7 @@ public class PartitionDispatcher {
         this.csvPath      = csvPath;
         this.numWorkers   = numWorkers;
         this.workerQueues = workerQueues;
-
-        this.chunkBuffers = new byte[numWorkers]
-                [ReliableSignaling.GUARANTEED_CHUNK_SIZE + BUFFER_MARGIN];
+        this.chunkBuffers = new byte[numWorkers][ReliableSignaling.GUARANTEED_CHUNK_SIZE + BUFFER_MARGIN];
         this.chunkCursors = new int[numWorkers]; 
     }
 
@@ -45,8 +42,7 @@ public class PartitionDispatcher {
         try (FileInputStream fis = new FileInputStream(csvPath)) {
             byte[] readBuf  = new byte[READ_BUFFER];
             byte[] lineBuf  = new byte[8192];
-            int    linePos  = 0;
-            int    bytesRead;
+            int    linePos  = 0, bytesRead;
             long   totalRead = 0;
 
             while ((bytesRead = fis.read(readBuf)) != -1) {
@@ -65,22 +61,17 @@ public class PartitionDispatcher {
                 }
             }
             finalizeProduction(totalRead);
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+        } catch (Exception e) { e.printStackTrace(); }
     }
 
     private void routeLine(byte[] line, int len) throws InterruptedException {
         int lastComma = -1;
-        for (int i = len - 1; i >= 0; i--) {
-            if (line[i] == ',') { lastComma = i; break; }
-        }
+        for (int i = len - 1; i >= 0; i--) if (line[i] == ',') { lastComma = i; break; }
         if (lastComma == -1) return;
 
         int busId = FastCsvParser.parseFastInt(line, lastComma + 1, len);
         int slot  = SeparableDependenciesPartitioner.separateDependencies(busId, numWorkers);
 
-        // Escribir directo en buffer preallocado
         byte[] buf = chunkBuffers[slot];
         int    cur = chunkCursors[slot];
         System.arraycopy(line, 0, buf, cur, len);
@@ -88,7 +79,6 @@ public class PartitionDispatcher {
         buf[cur++] = '\n';
         chunkCursors[slot] = cur;
 
-        // Flush cuando el buffer supera el tamaño objetivo
         if (cur >= ReliableSignaling.GUARANTEED_CHUNK_SIZE) {
             flushBuffer(slot);
         }
@@ -97,7 +87,8 @@ public class PartitionDispatcher {
     private void flushBuffer(int slot) throws InterruptedException {
         int cur = chunkCursors[slot];
         if (cur == 0) return;
-        // Una sola copia por chunk (~1MB), no una por línea
+        
+        // Enviamos el chunk crudo a la cola. La compresión se hará en paralelo en pullChunk.
         workerQueues[slot].put(Arrays.copyOf(chunkBuffers[slot], cur));
         chunkCursors[slot] = 0;
     }
