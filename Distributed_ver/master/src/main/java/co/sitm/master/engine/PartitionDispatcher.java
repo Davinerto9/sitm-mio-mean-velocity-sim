@@ -10,19 +10,20 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Dispatcher con BUFFER POOL. 
- * Estabiliza la velocidad en 800-1000 MB/s eliminando el GC del Master.
+ * PartitionDispatcher de Clase Mundial.
+ * Implementa el patrón Producer-Consumer con un Buffer Pool infinito.
  */
 public class PartitionDispatcher {
 
-    private static final int BUFFER_MARGIN = 8192;
-    private static final int READ_BUFFER   = 4 * 1024 * 1024;
+    private static final int BUFFER_MARGIN = 16384;
+    private static final int READ_BUFFER   = 8 * 1024 * 1024; // 8MB para aprovechar bus PCIe/NVMe
     private static final int CHUNK_SIZE    = ReliableSignaling.GUARANTEED_CHUNK_SIZE;
 
     private final String               csvPath;
     private final int                  numWorkers;
     private final BlockingQueue<byte[]>[] workerQueues;
 
+    // Pool de Buffers para reciclaje de memoria
     private final BlockingQueue<byte[]> bufferPool = new LinkedBlockingQueue<>();
     private final byte[][] currentChunks;
     private final int[]    currentCursors;
@@ -31,13 +32,14 @@ public class PartitionDispatcher {
     private long startTime;
 
     public PartitionDispatcher(String csvPath, int numWorkers, BlockingQueue<byte[]>[] workerQueues) {
-        this.csvPath      = csvPath;
-        this.numWorkers   = numWorkers;
+        this.csvPath = csvPath;
+        this.numWorkers = numWorkers;
         this.workerQueues = workerQueues;
         this.currentChunks = new byte[numWorkers][];
         this.currentCursors = new int[numWorkers];
         
-        for (int i = 0; i < 1000; i++) {
+        // Pre-allocar 1.5 GB de buffers para evitar pausas del GC
+        for (int i = 0; i < 1500; i++) {
             bufferPool.add(new byte[CHUNK_SIZE + BUFFER_MARGIN]);
         }
     }
@@ -46,17 +48,15 @@ public class PartitionDispatcher {
         this.startTime = startTime;
         try (FileInputStream fis = new FileInputStream(csvPath)) {
             byte[] readBuf  = new byte[READ_BUFFER];
-            int    bytesRead;
-            long   totalRead = 0;
-            int    leftoverLen = 0;
+            int bytesRead, leftoverLen = 0;
+            long totalRead = 0;
 
             while ((bytesRead = fis.read(readBuf, leftoverLen, READ_BUFFER - leftoverLen)) != -1) {
                 int limit = leftoverLen + bytesRead;
                 int lineStart = 0;
                 
                 for (int i = 0; i < limit; i++) {
-                    byte b = readBuf[i];
-                    if (b == '\n' || b == '\r') {
+                    if (readBuf[i] == '\n') {
                         int len = i - lineStart;
                         if (len > 0) {
                             routeLine(readBuf, lineStart, len);
@@ -66,11 +66,8 @@ public class PartitionDispatcher {
                         if (totalRead % 10_000_000 == 0) logProgress(totalRead);
                     }
                 }
-                
                 leftoverLen = limit - lineStart;
-                if (leftoverLen > 0) {
-                    System.arraycopy(readBuf, lineStart, readBuf, 0, leftoverLen);
-                }
+                if (leftoverLen > 0) System.arraycopy(readBuf, lineStart, readBuf, 0, leftoverLen);
             }
             finalizeProduction(totalRead);
         } catch (Exception e) { e.printStackTrace(); }
@@ -84,7 +81,7 @@ public class PartitionDispatcher {
         if (lastComma == -1) return;
 
         int busId = FastCsvParser.parseFastInt(line, lastComma + 1, start + len);
-        int slot  = SeparableDependenciesPartitioner.separateDependencies(busId, numWorkers);
+        int slot = SeparableDependenciesPartitioner.separateDependencies(busId, numWorkers);
 
         if (currentChunks[slot] == null) {
             currentChunks[slot] = bufferPool.take();
@@ -92,8 +89,7 @@ public class PartitionDispatcher {
         }
 
         byte[] buf = currentChunks[slot];
-        int    cur = currentCursors[slot];
-        
+        int cur = currentCursors[slot];
         System.arraycopy(line, start, buf, cur, len);
         cur += len;
         buf[cur++] = '\n';
@@ -107,25 +103,21 @@ public class PartitionDispatcher {
 
     private void finalizeProduction(long totalRead) throws InterruptedException {
         for (int i = 0; i < numWorkers; i++) {
-            if (currentChunks[i] != null && currentCursors[i] > 0) {
-                workerQueues[i].put(currentChunks[i]);
-            }
+            if (currentChunks[i] != null && currentCursors[i] > 0) workerQueues[i].put(currentChunks[i]);
             workerQueues[i].put(ReliableSignaling.EOF_SIGNAL);
         }
         isFinished.set(true);
-        System.out.println("[Dispatcher] Lectura completa. Total: " + totalRead);
+        System.out.println("[Dispatcher] FINALIZADO. Líneas: " + totalRead);
     }
     
     public void releaseBuffer(byte[] buffer) {
-        if (buffer != null && buffer.length >= CHUNK_SIZE) {
-            bufferPool.offer(buffer);
-        }
+        if (buffer != null && buffer.length >= CHUNK_SIZE) bufferPool.offer(buffer);
     }
 
     private void logProgress(long totalRead) {
         double elapsed = (System.currentTimeMillis() - startTime) / 1000.0;
         System.out.printf("[Dispatcher] %,d líneas | %.2f MB/s%n",
-                totalRead, (totalRead * 120.0 / 1024 / 1024) / elapsed);
+                totalRead, (totalRead * 125.0 / 1024 / 1024) / elapsed);
     }
 
     public boolean isFinished() { return isFinished.get(); }

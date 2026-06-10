@@ -5,29 +5,32 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Utilidad para la fase de JOIN (Figura 3.14).
- * Consolida los resultados parciales de múltiples hilos en un reporte final.
+ * Aggregator para tablas hash primitivas.
  */
 public final class ResultAggregator {
 
-    /**
-     * Une los resultados de todas las tareas independientes en un mapa único.
-     * Se ejecuta en un solo hilo para evitar contención (Mecánica de Join).
-     */
     public static Map<String, RouteMonthStats> aggregate(Iterable<IndependentComputationTask> tasks) {
         Map<String, RouteMonthStats> finalResults = new HashMap<>(8192);
 
         for (IndependentComputationTask task : tasks) {
-            for (Map.Entry<String, double[]> entry : task.getAggregationResults().entrySet()) {
-                
-                String key = entry.getKey();
-                double[] values = entry.getValue();
+            long[] keys = task.getResultKeys();
+            float[] speeds = task.getResultSpeeds();
+            float[] counts = task.getResultCounts();
 
-                RouteMonthStats stats = finalResults.computeIfAbsent(
-                        key, k -> new RouteMonthStats(0.0, 0L));
+            for (int i = 0; i < keys.length; i++) {
+                if (keys[i] == 0) continue;
+
+                long k = keys[i];
+                int lineId = (int)(k >> 32);
+                int ymInt = (int)(k & 0xFFFFFFFFL);
                 
-                stats.sumSpeed += values[0];
-                stats.count += (long) values[1];
+                String keyStr = lineId + "_" + (ymInt / 100) + "-" + String.format("%02d", ymInt % 100);
+                
+                RouteMonthStats stats = finalResults.computeIfAbsent(
+                        keyStr, x -> new RouteMonthStats(0.0f, 0L));
+                
+                stats.sumSpeed += speeds[i];
+                stats.count += (long) counts[i];
             }
         }
         return finalResults;
