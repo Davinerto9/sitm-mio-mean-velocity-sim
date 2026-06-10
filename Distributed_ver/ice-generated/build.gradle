@@ -1,0 +1,22 @@
+plugins {
+    id 'com.zeroc.gradle.ice-builder.slice'
+}
+
+dependencies {
+    // Only needs runtime
+}
+
+slice {
+    java {
+        files = [file("${rootProject.projectDir}/slice/Cluster.ice")]
+    }
+}
+
+// Ensure generated code is visible to IDE and other projects
+sourceSets {
+    main {
+        java {
+            srcDir 'generated'
+        }
+    }
+}

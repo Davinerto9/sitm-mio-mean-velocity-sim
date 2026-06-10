@@ -1,0 +1,16 @@
+dependencies {
+    implementation project(':common')
+    implementation project(':ice-generated')
+}
+
+jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes(
+            "Main-Class": "co.sitm.master.MasterMain"
+        )
+    }
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+}
