@@ -1,44 +1,33 @@
 package co.sitm.util;
 
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
-
 /**
- * Utilidad de parsing de ultra-alto rendimiento.
- * Optimizada para evitar cualquier llamada a librerías lentas de Java.
+ * Utilidad de ultra-alto rendimiento para el motor distribuido.
  */
 public final class ByteEfficientParser {
 
     /**
-     * Busca los límites de campos en una línea de CSV.
+     * Parsea un timestamp "YYYY-MM-DD HH:MM:SS" a milisegundos epoch UTC.
+     * OPTIMIZACIÓN EXTREMA: Cero creación de objetos. Puro cálculo matemático.
      */
-    public static int findFields(byte[] b, int start, int end, int[] indices) {
-        int commaCount = 0;
-        for (int i = start; i < end; i++) {
-            if (b[i] == ',') {
-                commaCount++;
-                if (commaCount < indices.length) indices[commaCount] = i;
-            }
-        }
-        return commaCount;
-    }
+    public static long parseTimestampEpoch(byte[] b, int s) {
+        int year = (b[s]-48)*1000 + (b[s+1]-48)*100 + (b[s+2]-48)*10 + (b[s+3]-48);
+        int mon  = (b[s+5]-48)*10  + (b[s+6]-48);
+        int day  = (b[s+8]-48)*10  + (b[s+9]-48);
+        int hh   = (b[s+11]-48)*10 + (b[s+12]-48);
+        int mm   = (b[s+14]-48)*10 + (b[s+15]-48);
+        int ss   = (b[s+17]-48)*10 + (b[s+18]-48);
 
-    /**
-     * Parsea un timestamp UTC de forma matemática (Mucho más rápido que LocalDateTime).
-     * Formato: "YYYY-MM-DD HH:MM:SS"
-     */
-    public static long parseTimestampFast(byte[] b, int s) {
-        // Extracción rápida de componentes
-        int y  = (b[s  ]-48)*1000 + (b[s+1]-48)*100 + (b[s+2]-48)*10 + (b[s+3]-48);
-        int mo = (b[s+5]-48)*10   + (b[s+6]-48);
-        int d  = (b[s+8]-48)*10   + (b[s+9]-48);
-        int hh = (b[s+11]-48)*10  + (b[s+12]-48);
-        int mm = (b[s+14]-48)*10  + (b[s+15]-48);
-        int ss = (b[s+17]-48)*10  + (b[s+18]-48);
+        if (mon <= 2) {
+            mon += 12;
+            year--;
+        }
+        long era = (year >= 0 ? year : year - 399) / 400;
+        int yoe = (int) (year - era * 400);
+        int doy = (153 * mon - 457) / 5 + day - 1;
+        int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long days = era * 146097 + doe - 719468;
         
-        // Usamos LocalDateTime solo para el cálculo de epoch (Java 8+ es eficiente aquí)
-        // Pero idealmente esto se podría optimizar más con una tabla de días por mes.
-        return LocalDateTime.of(y, mo, d, hh, mm, ss).toInstant(ZoneOffset.UTC).toEpochMilli();
+        return (days * 86400 + hh * 3600 + mm * 60 + ss) * 1000;
     }
 
     public static boolean isSameMonth(byte[] b, int s, byte[] lastYm) {

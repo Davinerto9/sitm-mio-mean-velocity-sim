@@ -6,46 +6,46 @@ import co.sitm.util.GeoConstants;
 import co.sitm.util.SortBuffer;
 import co.sitm.velocity.SegmentCalculator;
 
-import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Inflater;
 
 /**
- * Task del Worker 100% NATIVA FLOAT.
- * Optimizada para evitar cualquier overhead de memoria o CPU.
+ * Task del Worker Ultra-Eficiente.
+ * Reduce la contención atómica y optimiza el escaneo.
  */
 public final class IndependentComputationTask implements Runnable {
 
     private final BlockingQueue<byte[]> chunkQueue;
-    private final Set<Integer> activeRoutes;
+    private final boolean[] routeLookup = new boolean[32768]; 
     private final AtomicLong sharedBytesCounter;
     private final AtomicLong sharedLinesCounter;
 
-    private static final int MAP_SIZE = 32768; 
+    private static final int MAP_SIZE = 262144; 
+    private static final int MASK = MAP_SIZE - 1;
     private final long[]    keys = new long[MAP_SIZE];
     private final float[]   sumSpeeds = new float[MAP_SIZE];
     private final float[]   counts = new float[MAP_SIZE];
 
-    private final SortBuffer sortBuffer = new SortBuffer(50);
+    private final SortBuffer sortBuffer = new SortBuffer(0);
     private final SegmentCalculator calculator = SegmentCalculator.create();
 
-    private byte[] lastYmBytes = new byte[7];
+    private final byte[] lastYmBytes = new byte[7];
     private int    lastYmInt   = 0;
     
     private final Inflater inflater = new Inflater();
     private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 8];
+    private final int[] fO = new int[16]; 
 
-    private long localBytes = 0L;
-    private long localLines = 0L;
-    private static final long FLUSH_INTERVAL = 100_000L;
-    private final int[] fieldIndices = new int[12];
+    private long localBytes = 0;
+    private long localLines = 0;
+    private static final long FLUSH_INTERVAL = 500_000; // Reducir contención AtomicLong
 
-    public IndependentComputationTask(BlockingQueue<byte[]> queue, Set<Integer> activeRoutes, AtomicLong bytesCounter, AtomicLong linesCounter) {
+    public IndependentComputationTask(BlockingQueue<byte[]> queue, int[] routes, AtomicLong bytesCounter, AtomicLong linesCounter) {
         this.chunkQueue = queue;
-        this.activeRoutes = activeRoutes;
         this.sharedBytesCounter = bytesCounter;
         this.sharedLinesCounter = linesCounter;
+        for (int r : routes) if (r >= 0 && r < routeLookup.length) routeLookup[r] = true;
     }
 
     @Override
@@ -57,103 +57,111 @@ public final class IndependentComputationTask implements Runnable {
 
                 inflater.reset();
                 inflater.setInput(compressedChunk);
-                int size = inflater.inflate(decompressBuf);
+                int size = 0;
+                try {
+                    size = inflater.inflate(decompressBuf);
+                } catch (Exception e) { continue; }
                 
-                processChunk(decompressBuf, size);
+                processChunkHot(decompressBuf, size);
                 updateProgress(size);
             }
             flushFinal();
-        } catch (Exception e) { e.printStackTrace(); }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
-    private void processChunk(byte[] chunk, int len) {
+    private void processChunkHot(byte[] b, int len) {
         int lineStart = 0;
+        int cC = 0; 
         for (int i = 0; i < len; i++) {
-            if (chunk[i] == '\n') {
-                if (i > lineStart) {
-                    processLine(chunk, lineStart, i);
+            byte v = b[i];
+            if (v == ',') {
+                if (++cC < 15) fO[cC] = i;
+            } else if (v == '\n') {
+                if (cC >= 11) {
+                    processLine(b, lineStart, i, cC);
                     localLines++;
                 }
                 lineStart = i + 1;
+                cC = 0;
             }
         }
     }
 
-    private void processLine(byte[] b, int start, int end) {
-        int commaCount = ByteEfficientParser.findFields(b, start, end, fieldIndices);
-        if (commaCount < 11) return;
-
+    private void processLine(byte[] b, int start, int end, int cC) {
         try {
-            int lineId = co.sitm.util.FastCsvParser.parseFastInt(b, fieldIndices[7] + 1, fieldIndices[8]);
-            if (!activeRoutes.isEmpty() && !activeRoutes.contains(lineId)) return;
+            int lId = 0;
+            for (int i = fO[7] + 1; i < fO[8]; i++) lId = lId * 10 + (b[i] - 48);
+            if (lId >= 0 && lId < routeLookup.length && !routeLookup[lId]) return;
 
-            int dStart = fieldIndices[10] + 1;
-            int busId = co.sitm.util.FastCsvParser.parseFastInt(b, fieldIndices[11] + 1, end);
+            int bId = 0;
+            for (int i = fO[cC] + 1; i < end; i++) bId = bId * 10 + (b[i] - 48);
             
-            float lat = (float) (co.sitm.util.FastCsvParser.parseFastLong(b, fieldIndices[4] + 1, fieldIndices[5]) / GeoConstants.COORD_SCALE);
-            float lon = (float) (co.sitm.util.FastCsvParser.parseFastLong(b, fieldIndices[5] + 1, fieldIndices[6]) / GeoConstants.COORD_SCALE);
-            long ts = ByteEfficientParser.parseTimestampFast(b, dStart);
+            long latR = 0; for (int i = fO[4] + 1; i < fO[5]; i++) latR = latR * 10 + (b[i] - 48);
+            long lonR = 0; for (int i = fO[5] + 1; i < fO[6]; i++) lonR = lonR * 10 + (b[i] - 48);
             
-            int ymInt;
-            if (ByteEfficientParser.isSameMonth(b, dStart, lastYmBytes)) {
-                ymInt = lastYmInt;
+            int dS = fO[10] + 1;
+            long ts = ByteEfficientParser.parseTimestampEpoch(b, dS);
+            
+            int ym;
+            if (b[dS] == lastYmBytes[0] && b[dS+6] == lastYmBytes[6]) {
+                ym = lastYmInt;
             } else {
-                System.arraycopy(b, dStart, lastYmBytes, 0, 7);
-                ymInt = ((b[dStart]-48)*1000 + (b[dStart+1]-48)*100 + (b[dStart+2]-48)*10 + (b[dStart+3]-48))*100 + ((b[dStart+5]-48)*10 + (b[dStart+6]-48));
-                lastYmInt = ymInt;
+                System.arraycopy(b, dS, lastYmBytes, 0, 7);
+                ym = ((b[dS]-48)*1000 + (b[dS+1]-48)*100 + (b[dS+2]-48)*10 + (b[dS+3]-48))*100 + ((b[dS+5]-48)*10 + (b[dS+6]-48));
+                lastYmInt = ym;
             }
 
-            if (sortBuffer.addPrimitive(busId, ts, lat, lon, lineId, ymInt)) {
-                accumulatePrimitive(busId);
+            if (sortBuffer.addPrimitive(bId, ts, (float)latR * GeoConstants.INV_COORD_SCALE, (float)lonR * GeoConstants.INV_COORD_SCALE, lId, ym)) {
+                accumulate(bId);
             }
-
         } catch (Exception ignored) {}
     }
 
-    private void accumulatePrimitive(int busId) {
-        int size = sortBuffer.getCursor(busId);
+    private void accumulate(int bId) {
+        int size = sortBuffer.getCursor(bId);
         if (size < 2) return;
 
-        long[] ts = sortBuffer.getTs(busId);
-        float[] lat = sortBuffer.getLat(busId);
-        float[] lon = sortBuffer.getLon(busId);
-        int[] lid = sortBuffer.getLid(busId);
-        int[] ym = sortBuffer.getYm(busId);
+        int base = sortBuffer.getBase(bId);
+        long[] ts = sortBuffer.getTsData();
+        float[] lat = sortBuffer.getLatData();
+        float[] lon = sortBuffer.getLonData();
+        int[] lid = sortBuffer.getLidData();
+        int[] ym = sortBuffer.getYmData();
 
         for (int i = 1; i < size; i++) {
-            // Llamada FLOAT pura - Sin conversiones
-            float[] res = calculator.calculateSegment(ts[i-1], lat[i-1], lon[i-1], lid[i-1], ts[i], lat[i], lon[i], lid[i]);
+            int p = base + i - 1;
+            int c = base + i;
+            float[] res = calculator.calculateSegment(ts[p], lat[p], lon[p], lid[p], ts[c], lat[c], lon[c], lid[c]);
             if (res != null) {
-                long key = ((long)lid[i] << 32) | ym[i];
-                putResult(key, res[0]);
+                long key = ((long)lid[c] << 32) | ym[c];
+                int h = (int)((key ^ (key >>> 32)) & MASK);
+                while (keys[h] != 0 && keys[h] != key) h = (h + 1) & MASK;
+                keys[h] = key;
+                sumSpeeds[h] += res[0];
+                counts[h] += 1.0f;
             }
         }
-        
-        ts[0] = ts[size-1]; lat[0] = lat[size-1]; lon[0] = lon[size-1]; lid[0] = lid[size-1]; ym[0] = ym[size-1];
-        sortBuffer.resetCursor(busId, 1);
+        int last = base + size - 1;
+        ts[base] = ts[last]; lat[base] = lat[last]; lon[base] = lon[last]; lid[base] = lid[last]; ym[base] = ym[last];
+        sortBuffer.resetCursor(bId, 1);
     }
 
-    private void putResult(long key, float speed) {
-        int h = (int)((key ^ (key >>> 32)) & (MAP_SIZE - 1));
-        while (keys[h] != 0 && keys[h] != key) h = (h + 1) & (MAP_SIZE - 1);
-        keys[h] = key;
-        sumSpeeds[h] += speed;
-        counts[h] += 1.0f;
-    }
-
-    private void updateProgress(int bytes) {
-        localBytes += bytes;
+    private void updateProgress(int size) {
+        localBytes += size;
         if (localLines >= FLUSH_INTERVAL) {
             sharedBytesCounter.addAndGet(localBytes);
             sharedLinesCounter.addAndGet(localLines);
-            localBytes = 0L; localLines = 0L;
+            localBytes = 0; localLines = 0;
         }
     }
 
     private void flushFinal() {
-        for (int busId : sortBuffer.getActiveBuses()) {
-            sortBuffer.flushBus(busId);
-            accumulatePrimitive(busId);
+        java.util.BitSet active = sortBuffer.getActiveBuses();
+        for (int bId = active.nextSetBit(0); bId >= 0; bId = active.nextSetBit(bId+1)) {
+            sortBuffer.flushBus(bId);
+            accumulate(bId);
         }
         sharedBytesCounter.addAndGet(localBytes);
         sharedLinesCounter.addAndGet(localLines);

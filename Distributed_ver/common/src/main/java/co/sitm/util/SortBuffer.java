@@ -1,38 +1,44 @@
 package co.sitm.util;
 
-import java.util.*;
-
 /**
- * Buffer de reordenamiento PRIMITIVO.
+ * SortBuffer de Memoria Plana (Flat Memory).
+ * Un solo bloque de memoria contigua para máxima afinidad de caché.
  */
 public final class SortBuffer {
 
-    private final int flushThreshold;
+    private static final int THRESHOLD = 64; 
+    private static final int SHIFT     = 6;  // 2^6 = 64
+    private static final int MAX_BUSES = 12001; 
     
-    private final Map<Integer, long[]>   tsBufs   = new HashMap<>(10_000);
-    private final Map<Integer, float[]>  latBufs  = new HashMap<>(10_000);
-    private final Map<Integer, float[]>  lonBufs  = new HashMap<>(10_000);
-    private final Map<Integer, int[]>    lIdBufs  = new HashMap<>(10_000);
-    private final Map<Integer, int[]>    ymBufs   = new HashMap<>(10_000); 
-    private final Map<Integer, Integer>  cursors  = new HashMap<>(10_000);
+    private final long[]   tsData  = new long[MAX_BUSES << SHIFT];
+    private final float[]  latData = new float[MAX_BUSES << SHIFT];
+    private final float[]  lonData = new float[MAX_BUSES << SHIFT];
+    private final int[]    lIdData = new int[MAX_BUSES << SHIFT];
+    private final int[]    ymData  = new int[MAX_BUSES << SHIFT];
+    private final int[]    cursors = new int[MAX_BUSES];
+    
+    private final java.util.BitSet activeBuses = new java.util.BitSet(MAX_BUSES);
 
-    public SortBuffer(int flushThreshold) {
-        this.flushThreshold = flushThreshold;
-    }
+    public SortBuffer(int ignored) {} 
 
     public boolean addPrimitive(int busId, long ts, float lat, float lon, int lineId, int ymInt) {
-        long[] tsArr = tsBufs.computeIfAbsent(busId, k -> new long[flushThreshold]);
-        int pos = cursors.getOrDefault(busId, 0);
+        if (busId < 0 || busId >= MAX_BUSES) return false;
 
-        tsArr[pos] = ts;
-        latBufs.computeIfAbsent(busId, k -> new float[flushThreshold])[pos] = lat;
-        lonBufs.computeIfAbsent(busId, k -> new float[flushThreshold])[pos] = lon;
-        lIdBufs.computeIfAbsent(busId, k -> new int[flushThreshold])[pos]    = lineId;
-        ymBufs.computeIfAbsent(busId, k -> new int[flushThreshold])[pos]     = ymInt;
+        int base = busId << SHIFT;
+        int pos  = cursors[busId];
+        int idx  = base + pos;
+
+        tsData[idx]  = ts;
+        latData[idx] = lat;
+        lonData[idx] = lon;
+        lIdData[idx] = lineId;
+        ymData[idx]  = ymInt;
+
+        if (pos == 0) activeBuses.set(busId);
 
         pos++;
-        if (pos < flushThreshold) {
-            cursors.put(busId, pos);
+        if (pos < THRESHOLD) {
+            cursors[busId] = pos;
             return false;
         }
         
@@ -41,47 +47,35 @@ public final class SortBuffer {
     }
 
     private void sort(int busId, int size) {
-        long[] ts = tsBufs.get(busId);
-        float[] lat = latBufs.get(busId);
-        float[] lon = lonBufs.get(busId);
-        int[] lid = lIdBufs.get(busId);
-        int[] ym = ymBufs.get(busId);
-
+        int base = busId << SHIFT;
         for (int i = 1; i < size; i++) {
-            long keyTs = ts[i];
-            float keyLat = lat[i];
-            float keyLon = lon[i];
-            int keyLid = lid[i];
-            int keyYm = ym[i];
+            long kT = tsData[base+i]; float kLa = latData[base+i]; float kLo = lonData[base+i]; 
+            int kLi = lIdData[base+i]; int kY = ymData[base+i];
             int j = i - 1;
-            while (j >= 0 && ts[j] > keyTs) {
-                ts[j+1] = ts[j];
-                lat[j+1] = lat[j];
-                lon[j+1] = lon[j];
-                lid[j+1] = lid[j];
-                ym[j+1] = ym[j];
+            while (j >= 0 && tsData[base+j] > kT) {
+                int curr = base + j;
+                int next = curr + 1;
+                tsData[next] = tsData[curr]; latData[next] = latData[curr]; 
+                lonData[next] = lonData[curr]; lIdData[next] = lIdData[curr]; ymData[next] = ymData[curr];
                 j--;
             }
-            ts[j+1] = keyTs;
-            lat[j+1] = keyLat;
-            lon[j+1] = keyLon;
-            lid[j+1] = keyLid;
-            ym[j+1] = keyYm;
+            tsData[base+j+1] = kT; latData[base+j+1] = kLa; lonData[base+j+1] = kLo; 
+            lIdData[base+j+1] = kLi; ymData[base+j+1] = kY;
         }
     }
 
-    public int getCursor(int busId) { return cursors.getOrDefault(busId, 0); }
-    public long[] getTs(int busId) { return tsBufs.get(busId); }
-    public float[] getLat(int busId) { return latBufs.get(busId); }
-    public float[] getLon(int busId) { return lonBufs.get(busId); }
-    public int[] getLid(int busId) { return lIdBufs.get(busId); }
-    public int[] getYm(int busId) { return ymBufs.get(busId); }
+    public int getCursor(int bId) { return cursors[bId]; }
+    public long[] getTsData()  { return tsData; }
+    public float[] getLatData() { return latData; }
+    public float[] getLonData() { return lonData; }
+    public int[] getLidData()  { return lIdData; }
+    public int[] getYmData()   { return ymData; }
+    public int getBase(int bId) { return bId << SHIFT; }
 
-    public void resetCursor(int busId, int newPos) { cursors.put(busId, newPos); }
-    public Set<Integer> getActiveBuses() { return cursors.keySet(); }
+    public void resetCursor(int bId, int newPos) { cursors[bId] = newPos; }
+    public java.util.BitSet getActiveBuses() { return activeBuses; }
     
     public void flushBus(int busId) {
-        int size = cursors.getOrDefault(busId, 0);
-        if (size > 0) sort(busId, size);
+        if (cursors[busId] > 0) sort(busId, cursors[busId]);
     }
 }

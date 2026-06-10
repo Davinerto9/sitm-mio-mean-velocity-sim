@@ -17,12 +17,10 @@ public class MasterMain {
         initData.properties = Util.createProperties();
         initData.properties.setProperty("Ice.MessageSizeMax", "65536"); // 64MB
 
-        // Dimensionar al número real de Workers × 2
-        int iceThreads = numWorkers * 2;
-        initData.properties.setProperty("Ice.ThreadPool.Server.Size",
-                String.valueOf(iceThreads));
-        initData.properties.setProperty("Ice.ThreadPool.Server.SizeMax",
-                String.valueOf(iceThreads));
+        // 32 hilos para saturar el i9 con compresión paralela
+        int iceThreads = 32;
+        initData.properties.setProperty("Ice.ThreadPool.Server.Size", String.valueOf(iceThreads));
+        initData.properties.setProperty("Ice.ThreadPool.Server.SizeMax", String.valueOf(iceThreads));
 
         try (Communicator communicator = Util.initialize(args, initData)) {
             ObjectAdapter adapter = communicator.createObjectAdapterWithEndpoints(

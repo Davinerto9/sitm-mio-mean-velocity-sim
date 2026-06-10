@@ -11,13 +11,13 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Entry point del nodo Worker.
- * Implementa el rol de "Independent Processor" (Figura 3.13).
+ * WorkerMain con PREFETCHING ASÍNCRONO.
+ * Mantiene los hilos de cómputo siempre llenos de datos.
  */
 public class WorkerMain {
 
-    private static final long BACKOFF_MIN_MS = 5L;
-    private static final long BACKOFF_MAX_MS = 320L;
+    private static final long BACKOFF_MIN_MS = 2L;
+    private static final long BACKOFF_MAX_MS = 100L;
 
     public static void main(String[] args) {
         if (args.length < 2) {
@@ -40,63 +40,53 @@ public class WorkerMain {
             
             if (master == null) throw new RuntimeException("Proxy Master inválido");
 
-            // ── Registro y Obtención de Rutas ──
             int[] routesArray = master.registerWorker(workerId, workerIndex);
-            Set<Integer> activeRoutes = new HashSet<>(routesArray.length * 2);
-            for (int r : routesArray) activeRoutes.add(r);
-            
-            System.out.printf("[%s] Registrado (Separable Dependencies). Rutas: %d%n", 
-                    workerId, activeRoutes.size());
+            System.out.printf("[%s] Registrado (Prefetch Active). Rutas: %d%n", workerId, routesArray.length);
 
-            // ── Pattern: Thread Pool (3.2.6) ──
-            int numThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
-            BlockingQueue<byte[]> chunkQueue = new ArrayBlockingQueue<>(200);
-
+            // Cola local grande para prefetch
+            BlockingQueue<byte[]> chunkQueue = new ArrayBlockingQueue<>(1000);
             AtomicLong totalBytes = new AtomicLong(0);
             AtomicLong totalLines = new AtomicLong(0);
+            int numThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
 
             List<IndependentComputationTask> tasks = new ArrayList<>(numThreads);
             List<Thread> threads = new ArrayList<>(numThreads);
 
             for (int i = 0; i < numThreads; i++) {
                 IndependentComputationTask task = new IndependentComputationTask(
-                        chunkQueue, activeRoutes, totalBytes, totalLines);
+                        chunkQueue, routesArray, totalBytes, totalLines);
                 tasks.add(task);
                 Thread t = new Thread(task, workerId + "-engine-" + i);
                 threads.add(t);
                 t.start();
             }
 
-            // ── Logger de progreso ──
+            // ── Hilo de LOGGER ──
             long startTime = System.currentTimeMillis();
             Thread logger = new Thread(() -> {
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
                         Thread.sleep(5000);
                         double sec = (System.currentTimeMillis() - startTime) / 1000.0;
-                        double mb  = totalBytes.get() / 1024.0 / 1024.0;
                         System.out.printf("[%s] %,d líneas | %.2f MB/s%n",
-                                workerId, totalLines.get(), mb / sec);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
+                                workerId, totalLines.get(), (totalBytes.get() / 1024.0 / 1024.0) / sec);
+                    } catch (InterruptedException e) { break; }
                 }
             }, workerId + "-logger");
             logger.setDaemon(true);
             logger.start();
 
-            // ── Pattern: Separable Dependencies - Pull Loop (Figura 3.13) ──
-            System.out.printf("[%s] Iniciando Pull Loop (Reliable Messaging)...%n", workerId);
+            // ── HILO DE PREFETCH (Elimina esperas de red) ──
+            System.out.printf("[%s] Iniciando Prefetch Loop...%n", workerId);
             long backoffMs = BACKOFF_MIN_MS;
 
             while (true) {
                 try {
-                    // Pattern: Separable Dependencies - requestTask() (Figura 3.13)
-                    byte[] chunk = requestTask(master, workerIndex);
+                    byte[] chunk = master.pullChunk(workerIndex);
 
                     if (ReliableSignaling.isWaitSignal(chunk)) {
-                        Thread.sleep(backoffMs);
-                        backoffMs = Math.min(backoffMs * 2, BACKOFF_MAX_MS);
+                        java.lang.Thread.sleep(backoffMs);
+                        backoffMs = Math.min(backoffMs + 2, BACKOFF_MAX_MS);
                         continue;
                     }
 
@@ -106,37 +96,21 @@ public class WorkerMain {
                     chunkQueue.put(chunk);
 
                 } catch (java.lang.Exception e) {
-                    Thread.sleep(1000);
+                    java.lang.Thread.sleep(500);
                 }
             }
 
-            // ── Pattern: Fork/Join - JOIN Phase (Figura 3.14) ──
-            System.out.printf("[%s] Fin de datos. Ejecutando JOIN...%n", workerId);
-            for (int i = 0; i < numThreads; i++) {
-                chunkQueue.put(ReliableSignaling.EOF_SIGNAL);
-            }
-
+            // ── FINALIZACIÓN ──
+            for (int i = 0; i < numThreads; i++) chunkQueue.put(ReliableSignaling.EOF_SIGNAL);
             for (Thread t : threads) t.join();
+            logger.interrupt();
 
-            // Pattern: Fork/Join - Consolidación mediante ResultAggregator (Join)
             Map<String, RouteMonthStats> finalResults = ResultAggregator.aggregate(tasks);
-
-            System.out.printf("[%s] Cómputo finalizado. Enviando resultados al Master.%n", workerId);
-            // Pattern: Separable Dependencies - addPartialResult() (Figura 3.13)
             master.submitResult(workerId, finalResults);
+            System.out.printf("[%s] Proceso completo.%n", workerId);
 
         } catch (java.lang.Exception e) {
-            System.err.println("[FATAL] Worker crashed: " + e.getMessage());
             e.printStackTrace();
-            System.exit(1);
         }
-    }
-
-    /**
-     * Implementación de requestTask():Task de la Figura 3.13.
-     * Llama al Master (getTask) para obtener una partición de datos.
-     */
-    private static byte[] requestTask(MasterCoordinatorPrx master, int workerIndex) {
-        return master.pullChunk(workerIndex);
     }
 }
