@@ -34,10 +34,12 @@ public final class SegmentCalculator {
 
         if (dSq < GeoConstants.THRESHOLD_SQ) return null;
 
-        double v = Math.sqrt(dSq) / (dtMs * 0.001); // m/s
-        if (v > GeoConstants.MAX_SPEED_MS) return null;
+        double vMs = Math.sqrt(dSq) / (dtMs * 0.001); // metros por segundo
+        double vKmh = vMs * 3.6;
 
-        result[0] = v;
+        if (vKmh > GeoConstants.MAX_SPEED_KMH) return null;
+
+        result[0] = vKmh;
         return result;
     }
 }

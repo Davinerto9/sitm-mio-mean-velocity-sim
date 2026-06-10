@@ -8,8 +8,8 @@ public final class GeoConstants {
     public static final double LON_TO_M     = 111000.0;
 
     // Filtros de calidad GPS
-    public static final double THRESHOLD_SQ = 100.0;   // 10² m² — bus quieto o señal ruidosa
-    public static final double MAX_SPEED_MS = 33.3;    // 120 km/h — anomalía GPS
+    public static final double THRESHOLD_SQ = 1.0;     // 1m² — bus moviéndose mínimamente
+    public static final double MAX_SPEED_KMH = 120.0;  // 120 km/h — anomalía GPS
     public static final long   MAX_DT_MS    = 60000L; // 60 s — gap mayor = evento distinto
 
     // Las coordenadas vienen como enteros × 10^7 en el CSV
