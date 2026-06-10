@@ -4,13 +4,13 @@ import co.sitm.partition.SeparableDependenciesPartitioner;
 import co.sitm.protocol.ReliableSignaling;
 
 import java.io.*;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Dispatcher Valkiria con BACKPRESSURE ESTRICTO.
- * Evita el OOM deteniendo la lectura si los Workers no pueden seguir el ritmo.
+ * Dispatcher Valkiria - Versión Segura y Veloz.
+ * Usa put() para asegurar que no se pierdan datos mientras los workers se conectan.
  */
 public class PartitionDispatcher {
 
@@ -22,8 +22,7 @@ public class PartitionDispatcher {
     private final int                  numWorkers;
     private final BlockingQueue<byte[]>[] workerQueues;
 
-    // Pool de tamaño FIJO para evitar OOM
-    private final BlockingQueue<byte[]> bufferPool;
+    private final BlockingQueue<byte[]> bufferPool = new LinkedBlockingQueue<>();
     private final byte[][] currentChunks;
     private final int[]    currentCursors;
 
@@ -37,8 +36,6 @@ public class PartitionDispatcher {
         this.currentChunks = new byte[numWorkers][];
         this.currentCursors = new int[numWorkers];
         
-        // 2000 buffers = 2GB de RAM. Suficiente para prefetch.
-        this.bufferPool = new ArrayBlockingQueue<>(2000);
         for (int i = 0; i < 2000; i++) {
             bufferPool.add(new byte[CHUNK_SIZE + BUFFER_MARGIN]);
         }
@@ -83,8 +80,7 @@ public class PartitionDispatcher {
         int slot = SeparableDependenciesPartitioner.separateDependencies(bId, numWorkers);
 
         if (currentChunks[slot] == null) {
-            // BACKPRESSURE: take() bloquea al Master si el pool está vacío.
-            currentChunks[slot] = bufferPool.take(); 
+            currentChunks[slot] = bufferPool.take(); // Bloquea si el pool está vacío
             currentCursors[slot] = 0;
         }
 
@@ -97,7 +93,8 @@ public class PartitionDispatcher {
         currentCursors[slot] = cur;
 
         if (cur >= CHUNK_SIZE) {
-            // offer() con timeout o put() para asegurar entrega
+            // USAR PUT: Si el worker no se ha conectado, el Master ESPERA. 
+            // Esto asegura que no se pierdan datos.
             workerQueues[slot].put(buf);
             currentChunks[slot] = null;
         }
@@ -115,10 +112,7 @@ public class PartitionDispatcher {
     }
     
     public void releaseBuffer(byte[] buffer) {
-        // Devolver al pool fijo (offer no bloqueante ya que el pool tiene capacidad fija)
-        if (buffer != null && buffer.length >= CHUNK_SIZE) {
-            bufferPool.offer(buffer);
-        }
+        if (buffer != null && buffer.length >= CHUNK_SIZE) bufferPool.offer(buffer);
     }
 
     private void logProgress(long totalRead) {

@@ -10,20 +10,10 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * WorkerMain con PREFETCHING ASÍNCRONO.
- * Mantiene los hilos de cómputo siempre llenos de datos.
- */
 public class WorkerMain {
 
-    private static final long BACKOFF_MIN_MS = 2L;
-    private static final long BACKOFF_MAX_MS = 100L;
-
     public static void main(String[] args) {
-        if (args.length < 2) {
-            System.err.println("Uso: WorkerMain <worker_index> <master_host>");
-            System.exit(1);
-        }
+        if (args.length < 2) System.exit(1);
 
         int    workerIndex = Integer.parseInt(args[0]);
         String masterHost  = args[1];
@@ -38,13 +28,9 @@ public class WorkerMain {
             MasterCoordinatorPrx master = MasterCoordinatorPrx.checkedCast(
                 communicator.stringToProxy("Master:default -h " + masterHost + " -p 10000"));
             
-            if (master == null) throw new RuntimeException("Proxy Master inválido");
-
             int[] routesArray = master.registerWorker(workerId, workerIndex);
-            System.out.printf("[%s] Registrado (Prefetch Active). Rutas: %d%n", workerId, routesArray.length);
-
-            // Cola local grande para prefetch
-            BlockingQueue<byte[]> chunkQueue = new ArrayBlockingQueue<>(1000);
+            
+            BlockingQueue<byte[]> chunkQueue = new ArrayBlockingQueue<>(2000);
             AtomicLong totalBytes = new AtomicLong(0);
             AtomicLong totalLines = new AtomicLong(0);
             int numThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
@@ -53,64 +39,55 @@ public class WorkerMain {
             List<Thread> threads = new ArrayList<>(numThreads);
 
             for (int i = 0; i < numThreads; i++) {
-                IndependentComputationTask task = new IndependentComputationTask(
-                        chunkQueue, routesArray, totalBytes, totalLines);
+                IndependentComputationTask task = new IndependentComputationTask(chunkQueue, routesArray, totalBytes, totalLines);
                 tasks.add(task);
                 Thread t = new Thread(task, workerId + "-engine-" + i);
                 threads.add(t);
                 t.start();
             }
 
-            // ── Hilo de LOGGER ──
-            long startTime = System.currentTimeMillis();
+            // Logger DAEMON
+            long startT = System.currentTimeMillis();
             Thread logger = new Thread(() -> {
-                while (!Thread.currentThread().isInterrupted()) {
+                while (true) {
                     try {
-                        Thread.sleep(5000);
-                        double sec = (System.currentTimeMillis() - startTime) / 1000.0;
-                        System.out.printf("[%s] %,d líneas | %.2f MB/s%n",
-                                workerId, totalLines.get(), (totalBytes.get() / 1024.0 / 1024.0) / sec);
-                    } catch (InterruptedException e) { break; }
+                        java.lang.Thread.sleep(5000);
+                        double sec = (System.currentTimeMillis() - startT) / 1000.0;
+                        System.out.printf("[%s] %,d líneas | %.2f MB/s (Queue: %d)%n",
+                                workerId, totalLines.get(), (totalBytes.get()/1024.0/1024.0)/sec, chunkQueue.size());
+                    } catch (java.lang.Exception e) { break; }
                 }
-            }, workerId + "-logger");
+            });
             logger.setDaemon(true);
             logger.start();
 
-            // ── HILO DE PREFETCH (Elimina esperas de red) ──
-            System.out.printf("[%s] Iniciando Prefetch Loop...%n", workerId);
-            long backoffMs = BACKOFF_MIN_MS;
-
-            while (true) {
-                try {
-                    byte[] chunk = master.pullChunk(workerIndex);
-
-                    if (ReliableSignaling.isWaitSignal(chunk)) {
-                        java.lang.Thread.sleep(backoffMs);
-                        backoffMs = Math.min(backoffMs + 2, BACKOFF_MAX_MS);
-                        continue;
+            // MULTI-PULL LOOP
+            CountDownLatch pullLatch = new CountDownLatch(2);
+            for (int i = 0; i < 2; i++) {
+                new Thread(() -> {
+                    while (true) {
+                        try {
+                            byte[] chunk = master.pullChunk(workerIndex);
+                            if (ReliableSignaling.isEOF(chunk)) break;
+                            if (ReliableSignaling.isWaitSignal(chunk)) {
+                                java.lang.Thread.sleep(5);
+                                continue;
+                            }
+                            chunkQueue.put(chunk);
+                        } catch (java.lang.Exception e) { try { java.lang.Thread.sleep(500); } catch (java.lang.Exception ignored) {} }
                     }
-
-                    if (ReliableSignaling.isEOF(chunk)) break;
-
-                    backoffMs = BACKOFF_MIN_MS;
-                    chunkQueue.put(chunk);
-
-                } catch (java.lang.Exception e) {
-                    java.lang.Thread.sleep(500);
-                }
+                    pullLatch.countDown();
+                }).start();
             }
 
-            // ── FINALIZACIÓN ──
+            pullLatch.await();
             for (int i = 0; i < numThreads; i++) chunkQueue.put(ReliableSignaling.EOF_SIGNAL);
             for (Thread t : threads) t.join();
-            logger.interrupt();
 
-            Map<String, RouteMonthStats> finalResults = ResultAggregator.aggregate(tasks);
-            master.submitResult(workerId, finalResults);
-            System.out.printf("[%s] Proceso completo.%n", workerId);
+            master.submitResult(workerId, ResultAggregator.aggregate(tasks));
+            System.out.println("[" + workerId + "] FINALIZADO EXITOSAMENTE.");
+            System.exit(0);
 
-        } catch (java.lang.Exception e) {
-            e.printStackTrace();
-        }
+        } catch (java.lang.Exception e) { e.printStackTrace(); }
     }
 }

@@ -5,12 +5,18 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Aggregator para tablas hash primitivas.
+ * Aggregator de Alto Rendimiento.
+ * Realiza la consolidación de forma eficiente al final del Worker.
  */
 public final class ResultAggregator {
 
+    /**
+     * Consolida los resultados de todas las tareas.
+     * Usa StringBuilder para evitar la lentitud de String.format.
+     */
     public static Map<String, RouteMonthStats> aggregate(Iterable<IndependentComputationTask> tasks) {
-        Map<String, RouteMonthStats> finalResults = new HashMap<>(8192);
+        Map<String, RouteMonthStats> finalResults = new HashMap<>(16384);
+        StringBuilder sb = new StringBuilder(32);
 
         for (IndependentComputationTask task : tasks) {
             long[] keys = task.getResultKeys();
@@ -24,13 +30,22 @@ public final class ResultAggregator {
                 int lineId = (int)(k >> 32);
                 int ymInt = (int)(k & 0xFFFFFFFFL);
                 
-                String keyStr = lineId + "_" + (ymInt / 100) + "-" + String.format("%02d", ymInt % 100);
+                // Formateo manual ultra-rapido sin String.format
+                sb.setLength(0);
+                sb.append(lineId).append('_').append(ymInt / 100).append('-');
+                int mm = ymInt % 100;
+                if (mm < 10) sb.append('0');
+                sb.append(mm);
                 
-                RouteMonthStats stats = finalResults.computeIfAbsent(
-                        keyStr, x -> new RouteMonthStats(0.0f, 0L));
+                String keyStr = sb.toString();
                 
-                stats.sumSpeed += speeds[i];
-                stats.count += (long) counts[i];
+                RouteMonthStats stats = finalResults.get(keyStr);
+                if (stats == null) {
+                    finalResults.put(keyStr, new RouteMonthStats(speeds[i], (long)counts[i]));
+                } else {
+                    stats.sumSpeed += speeds[i];
+                    stats.count += (long)counts[i];
+                }
             }
         }
         return finalResults;

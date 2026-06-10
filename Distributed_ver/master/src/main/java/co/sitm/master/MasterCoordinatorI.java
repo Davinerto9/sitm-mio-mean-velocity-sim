@@ -10,10 +10,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 
-/**
- * MasterCoordinator Supersónico.
- * Configurado para 1.3 GB/s sostenidos.
- */
 public class MasterCoordinatorI implements MasterCoordinator {
 
     private final String csvPath;
@@ -26,11 +22,9 @@ public class MasterCoordinatorI implements MasterCoordinator {
     
     private final Map<String, Map<String, RouteMonthStats>> finalResults = new ConcurrentHashMap<>();
     private final AtomicInteger workersFinished = new AtomicInteger(0);
-    private final CountDownLatch startupLatch;
     private final Set<Integer> registeredIndices = ConcurrentHashMap.newKeySet();
     
-    // COMPRESIÓN MASIVA: 24 compresores paralelos
-    private static final ThreadLocal<Deflater> DEFLATERS = ThreadLocal.withInitial(() -> new Deflater(Deflater.BEST_SPEED));
+    private static final ThreadLocal<Deflater> DEFLATERS = ThreadLocal.withInitial(() -> new Deflater(1));
     private static final ThreadLocal<byte[]> COMPRESS_BUFS = ThreadLocal.withInitial(() -> new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 2]);
 
     private long startTime;
@@ -39,13 +33,10 @@ public class MasterCoordinatorI implements MasterCoordinator {
     public MasterCoordinatorI(String csvPath, int numWorkers, String routesPath) {
         this.csvPath = csvPath;
         this.numWorkers = numWorkers;
-        this.startupLatch = new CountDownLatch(numWorkers);
         this.workerQueues = new ArrayBlockingQueue[numWorkers];
-        
         for (int i = 0; i < numWorkers; i++) {
-            workerQueues[i] = new ArrayBlockingQueue<>(2000); // Cola masiva para evitar head-of-line blocking
+            workerQueues[i] = new ArrayBlockingQueue<>(2000); 
         }
-        
         this.dispatcher = new PartitionDispatcher(csvPath, numWorkers, workerQueues);
         loadActiveRoutes(routesPath);
     }
@@ -68,23 +59,16 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
     public void startProducing() {
         new Thread(() -> {
-            try {
-                startupLatch.await();
-                this.startTime = System.currentTimeMillis();
-                dispatcher.start(this.startTime);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            System.out.println("[Master] STARTING ENGINE IMMEDIATELY (Zero-Wait Mode).");
+            this.startTime = System.currentTimeMillis();
+            dispatcher.start(this.startTime);
         }).start();
     }
 
     @Override
     public byte[] pullChunk(int workerIndex, Current current) {
-        if (startupLatch.getCount() > 0) return ReliableSignaling.MASTER_BUSY_SIGNAL;
-
         try {
             byte[] rawChunk = workerQueues[workerIndex].poll();
-            
             if (rawChunk == null) {
                 return dispatcher.isFinished() ? ReliableSignaling.EOF_SIGNAL : ReliableSignaling.MASTER_BUSY_SIGNAL;
             }
@@ -92,53 +76,50 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
             Deflater deflater = DEFLATERS.get();
             byte[] compressBuf = COMPRESS_BUFS.get();
-            
             deflater.reset();
             deflater.setInput(rawChunk);
             deflater.finish();
             int size = deflater.deflate(compressBuf);
-            
             dispatcher.releaseBuffer(rawChunk);
-            
             return Arrays.copyOf(compressBuf, size);
-        } catch (Exception e) {
-            return ReliableSignaling.EOF_SIGNAL;
-        }
+        } catch (Exception e) { return ReliableSignaling.EOF_SIGNAL; }
     }
 
     @Override
     public int[] registerWorker(String workerId, int workerIndex, Current current) {
-        if (registeredIndices.add(workerIndex)) startupLatch.countDown();
+        registeredIndices.add(workerIndex);
+        System.out.println("[Master] Worker connected: " + workerId + " (" + registeredIndices.size() + "/" + numWorkers + ")");
         return activeRoutes.stream().mapToInt(i -> i).toArray();
     }
 
     @Override
     public void submitResult(String workerId, Map<String, RouteMonthStats> results, Current current) {
         finalResults.put(workerId, results);
-        if (workersFinished.incrementAndGet() == numWorkers) printFinalReport();
+        if (workersFinished.incrementAndGet() == numWorkers) {
+            new Thread(() -> {
+                printFinalReport();
+                System.out.println("[Master] Shutdown in 5 seconds...");
+                try { Thread.sleep(5000); } catch (Exception ignored) {}
+                System.exit(0);
+            }).start();
+        }
     }
 
-    @Override
-    public void heartbeat(String workerId, Current current) {}
-
-    @Override
-    public void reportError(String workerId, String errorMessage, Current current) {}
+    @Override public void heartbeat(String workerId, Current current) {}
+    @Override public void reportError(String workerId, String errorMessage, Current current) {}
 
     private void printFinalReport() {
         long duration = System.currentTimeMillis() - startTime;
         String resultsPath = System.getProperty("user.home") + "/data/results";
-        File dir = new File(resultsPath);
-        if (!dir.exists()) dir.mkdirs();
+        new File(resultsPath).mkdirs();
 
-        System.out.println("\n   RESULTADOS FINALES SITM-MIO (DISTRIBUIDO)");
-        System.out.printf("   Tiempo total: %,d ms%n", duration);
-
+        System.out.println("\n   RESULTADOS FINALES (DISTRIBUIDO) - Tiempo: " + duration + " ms");
         Map<String, RouteMonthStats> aggregated = new TreeMap<>();
+        long totalSegmentsProcessed = 0;
         for (Map<String, RouteMonthStats> m : finalResults.values()) {
-            m.forEach((k, v) -> aggregated.merge(k, v, (a, b) -> {
-                a.sumSpeed += b.sumSpeed; a.count += b.count; return a;
-            }));
+            m.forEach((k, v) -> aggregated.merge(k, v, (a, b) -> { a.sumSpeed += b.sumSpeed; a.count += b.count; return a; }));
         }
+        for (RouteMonthStats s : aggregated.values()) totalSegmentsProcessed += s.count;
 
         try (PrintWriter pwMonth = new PrintWriter(new FileWriter(resultsPath + "/sitm_route_month.csv"));
              PrintWriter pwGlobal = new PrintWriter(new FileWriter(resultsPath + "/sitm_route_global.csv"))) {
@@ -151,21 +132,18 @@ public class MasterCoordinatorI implements MasterCoordinator {
                 String[] p = key.split("_");
                 int id = Integer.parseInt(p[0]);
                 String name = routeNames.getOrDefault(id, "N/A");
-                
-                // FIX: stats.sumSpeed es double. Usamos double para el cálculo.
                 double avg = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) : 0.0;
-                
                 pwMonth.printf("%d,%s,%s,%.4f,%d%n", id, name, p[1], avg, stats.count);
-                global.merge(id, new RouteMonthStats(stats.sumSpeed, stats.count), (a, b) -> {
-                    a.sumSpeed += b.sumSpeed; a.count += b.count; return a;
-                });
+                global.merge(id, new RouteMonthStats(stats.sumSpeed, stats.count), (a, b) -> { a.sumSpeed += b.sumSpeed; a.count += b.count; return a; });
             });
 
             global.forEach((id, stats) -> {
-                double avg = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) : 0.0;
-                pwGlobal.printf("%d,%s,%.4f,%d%n", id, routeNames.getOrDefault(id, "N/A"), avg, stats.count);
+                String name = routeNames.getOrDefault(id, "N/A");
+                double avgGlobal = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) : 0.0;
+                pwGlobal.printf("%d,%s,%.4f,%d%n", id, name, avgGlobal, stats.count);
             });
-            System.out.println("   EXPORTACIÓN COMPLETADA EN: " + resultsPath);
+            System.out.println("   TOTAL SEGMENTOS VÁLIDOS: " + String.format("%,d", totalSegmentsProcessed));
+            System.out.println("   EXPORTACIÓN EXITOSA: " + resultsPath);
         } catch (IOException e) { e.printStackTrace(); }
     }
 }
