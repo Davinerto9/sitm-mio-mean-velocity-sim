@@ -124,7 +124,24 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
     private void printFinalReport() {
         long duration = System.currentTimeMillis() - startTime;
-        System.out.printf("\nTIEMPO TOTAL: %,d ms\n", duration);
-        // ... (resto del reporte simplificado para brevedad)
+        System.out.println("\n" + "=".repeat(75));
+        System.out.println("   RESULTADOS FINALES SITM-MIO (DISTRIBUIDO)");
+        System.out.printf("   Tiempo total: %,d ms%n", duration);
+        System.out.println("=".repeat(75));
+
+        Map<String, RouteMonthStats> aggregated = new TreeMap<>();
+        finalResults.values().forEach(m -> m.forEach((k, v) -> aggregated.merge(k, v, (a, b) -> {
+            a.sumSpeed += b.sumSpeed; a.count += b.count; return a;
+        })));
+
+        System.out.printf("%-10s %-15s %-10s %-16s %-12s%n", "lineId", "Nombre", "Mes", "Vel. prom (km/h)", "Segmentos");
+        System.out.println("-".repeat(75));
+
+        aggregated.forEach((key, stats) -> {
+            String[] parts = key.split("_");
+            int id = Integer.parseInt(parts[0]);
+            System.out.printf("%-10d %-15s %-10s %-16.2f %,d%n", 
+                id, routeNames.getOrDefault(id, "N/A"), parts[1], (stats.sumSpeed / stats.count), stats.count);
+        });
     }
 }

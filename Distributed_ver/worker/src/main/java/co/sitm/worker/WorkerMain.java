@@ -67,6 +67,24 @@ public class WorkerMain {
                 t.start();
             }
 
+            // ── Logger de progreso ──
+            long startTime = System.currentTimeMillis();
+            Thread logger = new Thread(() -> {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        Thread.sleep(5000);
+                        double sec = (System.currentTimeMillis() - startTime) / 1000.0;
+                        double mb  = totalBytes.get() / 1024.0 / 1024.0;
+                        System.out.printf("[%s] %,d líneas | %.2f MB/s%n",
+                                workerId, totalLines.get(), mb / sec);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }, workerId + "-logger");
+            logger.setDaemon(true);
+            logger.start();
+
             // ── Pattern: Separable Dependencies - Pull Loop (Figura 3.13) ──
             System.out.printf("[%s] Iniciando Pull Loop (Reliable Messaging)...%n", workerId);
             long backoffMs = BACKOFF_MIN_MS;
