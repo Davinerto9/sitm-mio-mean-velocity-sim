@@ -96,6 +96,9 @@ public class MasterCoordinatorI implements MasterCoordinator {
             deflater.finish();
             int size = deflater.deflate(compressBuf);
             
+            // LIBERAR BUFFER AL POOL (Crucial para estabilidad)
+            dispatcher.releaseBuffer(rawChunk);
+            
             return Arrays.copyOf(compressBuf, size);
         } catch (InterruptedException e) {
             return ReliableSignaling.EOF_SIGNAL;

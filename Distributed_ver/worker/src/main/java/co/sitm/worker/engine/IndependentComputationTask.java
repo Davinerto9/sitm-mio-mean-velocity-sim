@@ -1,23 +1,19 @@
 package co.sitm.worker.engine;
 
-import MIO.RouteMonthStats;
-import co.sitm.model.RouteMonthKey;
 import co.sitm.protocol.ReliableSignaling;
 import co.sitm.util.ByteEfficientParser;
 import co.sitm.util.GeoConstants;
 import co.sitm.util.SortBuffer;
 import co.sitm.velocity.SegmentCalculator;
 
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Inflater;
 
 /**
- * Task del Worker optimizada con DESCOMPRESIÓN y SoA SortBuffer.
- * CERO creación de objetos GpsRecord en el bucle principal.
+ * Task del Worker 100% PRIMITIVA.
+ * Cero creación de objetos (Strings/Keys) en el bucle principal.
  */
 public final class IndependentComputationTask implements Runnable {
 
@@ -26,21 +22,24 @@ public final class IndependentComputationTask implements Runnable {
     private final AtomicLong sharedBytesCounter;
     private final AtomicLong sharedLinesCounter;
 
-    // Agregación local: Clave = "lineId_YYYY-MM"
-    // El número de combinaciones únicas es pequeño (<10k), por lo que String es eficiente.
-    private final Map<String, double[]> localAggregation = new HashMap<>(4096);
+    // Tabla Hash Primitiva (Open Addressing) - Cero HashMaps de objetos
+    private static final int MAP_SIZE = 16384; 
+    private final long[]    keys = new long[MAP_SIZE];
+    private final float[]   sumSpeeds = new float[MAP_SIZE];
+    private final float[]   counts = new float[MAP_SIZE];
+
     private final SortBuffer sortBuffer = new SortBuffer(50);
     private final SegmentCalculator calculator = SegmentCalculator.create();
 
     private byte[] lastYmBytes = new byte[7];
-    private String lastYmStr = null;
+    private int    lastYmInt   = 0;
     
     private final Inflater inflater = new Inflater();
-    private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 3];
+    private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 4];
 
     private long localBytes = 0L;
     private long localLines = 0L;
-    private static final long FLUSH_INTERVAL = 50_000L;
+    private static final long FLUSH_INTERVAL = 100_000L;
     private final int[] fieldIndices = new int[12];
 
     public IndependentComputationTask(BlockingQueue<byte[]> queue, Set<Integer> activeRoutes, AtomicLong bytesCounter, AtomicLong linesCounter) {
@@ -57,7 +56,6 @@ public final class IndependentComputationTask implements Runnable {
                 byte[] compressedChunk = chunkQueue.take();
                 if (ReliableSignaling.isEOF(compressedChunk)) break;
 
-                // DESCOMPRESIÓN
                 inflater.reset();
                 inflater.setInput(compressedChunk);
                 int decompressedSize = inflater.inflate(decompressBuf);
@@ -92,21 +90,22 @@ public final class IndependentComputationTask implements Runnable {
 
             int dStart = fieldIndices[10] + 1;
             int busId = co.sitm.util.FastCsvParser.parseFastInt(b, fieldIndices[11] + 1, end);
+            
             double lat = co.sitm.util.FastCsvParser.parseFastLong(b, fieldIndices[4] + 1, fieldIndices[5]) / GeoConstants.COORD_SCALE;
             double lon = co.sitm.util.FastCsvParser.parseFastLong(b, fieldIndices[5] + 1, fieldIndices[6]) / GeoConstants.COORD_SCALE;
             long ts = ByteEfficientParser.parseTimestamp(b, dStart);
             
-            String ym;
+            int ymInt;
             if (ByteEfficientParser.isSameMonth(b, dStart, lastYmBytes)) {
-                ym = lastYmStr;
+                ymInt = lastYmInt;
             } else {
                 System.arraycopy(b, dStart, lastYmBytes, 0, 7);
-                lastYmStr = new String(b, dStart, 7);
-                ym = lastYmStr;
+                ymInt = ((b[dStart] - 48) * 1000 + (b[dStart+1] - 48) * 100 + (b[dStart+2] - 48) * 10 + (b[dStart+3] - 48)) * 100
+                        + ((b[dStart+5] - 48) * 10 + (b[dStart+6] - 48));
+                lastYmInt = ymInt;
             }
 
-            // Inserción PRIMITIVA en el SortBuffer
-            if (sortBuffer.addPrimitive(busId, ts, lat, lon, lineId, ym)) {
+            if (sortBuffer.addPrimitive(busId, ts, lat, lon, lineId, ymInt)) {
                 accumulatePrimitive(busId);
             }
 
@@ -121,23 +120,30 @@ public final class IndependentComputationTask implements Runnable {
         double[] lat = sortBuffer.getLat(busId);
         double[] lon = sortBuffer.getLon(busId);
         int[] lid = sortBuffer.getLid(busId);
-        String[] ym = sortBuffer.getYm(busId);
+        int[] ym = sortBuffer.getYm(busId);
 
         for (int i = 1; i < size; i++) {
             double[] res = calculator.calculateSegment(ts[i-1], lat[i-1], lon[i-1], lid[i-1], ts[i], lat[i], lon[i], lid[i]);
             if (res != null) {
-                // Clave String "lineId_yearMonth" - Se crean pocas Strings únicas
-                String key = lid[i] + "_" + ym[i];
-                double[] acc = localAggregation.computeIfAbsent(key, k -> new double[]{0.0, 0.0});
-                acc[0] += res[0];
-                acc[1] += 1.0;
+                // Clave long compuesta: CERO Strings.
+                long key = ((long)lid[i] << 32) | ym[i];
+                putResult(key, (float)res[0]);
             }
         }
         
-        // Mantener el último para continuidad
         ts[0] = ts[size-1]; lat[0] = lat[size-1]; lon[0] = lon[size-1];
         lid[0] = lid[size-1]; ym[0] = ym[size-1];
         sortBuffer.resetCursor(busId, 1);
+    }
+
+    private void putResult(long key, float speed) {
+        int h = (int)((key ^ (key >>> 32)) & (MAP_SIZE - 1));
+        while (keys[h] != 0 && keys[h] != key) {
+            h = (h + 1) & (MAP_SIZE - 1);
+        }
+        keys[h] = key;
+        sumSpeeds[h] += speed;
+        counts[h] += 1.0f;
     }
 
     private void updateProgress(int bytes) {
@@ -158,12 +164,7 @@ public final class IndependentComputationTask implements Runnable {
         sharedLinesCounter.addAndGet(localLines);
     }
 
-    public Map<String, double[]> getAggregationResults() {
-        return localAggregation;
-    }
-
-    // Mantenemos por compatibilidad si es necesario, pero el Aggregator debería usar getAggregationResults
-    public Map<RouteMonthKey, double[]> getResults() {
-        return new HashMap<>();
-    }
+    public long[] getResultKeys() { return keys; }
+    public float[] getResultSpeeds() { return sumSpeeds; }
+    public float[] getResultCounts() { return counts; }
 }
