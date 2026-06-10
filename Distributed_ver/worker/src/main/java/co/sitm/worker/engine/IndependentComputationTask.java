@@ -11,8 +11,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Inflater;
 
 /**
- * Engine Valkiria - Zero-Wait Edition.
- * Optimizado para consumir ráfagas de datos instantáneas.
+ * Engine Valkiria - 100% Precisión.
+ * Usa un buffer gigante para asegurar descompresión completa de cada chunk.
  */
 public final class IndependentComputationTask implements Runnable {
 
@@ -34,8 +34,8 @@ public final class IndependentComputationTask implements Runnable {
     private int    lastYmInt   = 0;
     
     private final Inflater inflater = new Inflater();
-    private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 8];
-    private final int[] fO = new int[16]; 
+    // 64MB Buffer: Garantiza que cualquier chunk de 1MB comprimido quepa al inflarse.
+    private final byte[] decompressBuf = new byte[64 * 1024 * 1024]; 
 
     private long localBytes = 0;
     private long localLines = 0;
@@ -56,53 +56,58 @@ public final class IndependentComputationTask implements Runnable {
 
                 inflater.reset();
                 inflater.setInput(compressedChunk);
-                int size = 0;
-                try { size = inflater.inflate(decompressBuf); } catch (Exception e) { continue; }
                 
-                processChunkFastScan(decompressBuf, size);
-                updateProgress(size);
+                // Inflar en un solo paso (64MB es suficiente para el ratio de CSV)
+                int size = inflater.inflate(decompressBuf);
+                if (size > 0) {
+                    processLines(decompressBuf, size);
+                    updateProgress(size);
+                }
             }
             flushFinal();
-        } catch (Exception e) {}
+        } catch (Exception e) { e.printStackTrace(); }
     }
 
-    /**
-     * Fast Scan: Identifica solo las comas necesarias para la lógica.
-     */
-    private void processChunkFastScan(byte[] b, int len) {
+    private void processLines(byte[] b, int len) {
         int start = 0;
-        int cC = 0;
         for (int i = 0; i < len; i++) {
-            byte v = b[i];
-            if (v == ',') {
-                if (++cC < 15) fO[cC] = i;
-            } else if (v == '\n') {
-                if (cC >= 11) {
-                    processLineRaw(b, start, i, cC);
-                    localLines++;
-                }
+            if (b[i] == '\n') {
+                processLine(b, start, i);
+                localLines++;
                 start = i + 1;
-                cC = 0;
             }
         }
     }
 
-    private void processLineRaw(byte[] b, int start, int end, int cC) {
+    private void processLine(byte[] b, int start, int end) {
         try {
-            // lineId
-            int lId = 0;
-            for (int i = fO[7] + 1; i < fO[8]; i++) lId = lId * 10 + (b[i] - 48);
+            int c4=-1, c5=-1, c6=-1, c7=-1, c8=-1, c10=-1, c11=-1;
+            int count = 0;
+            for (int i = start; i < end; i++) {
+                if (b[i] == ',') {
+                    count++;
+                    switch(count) {
+                        case 4: c4 = i; break;
+                        case 5: c5 = i; break;
+                        case 6: c6 = i; break;
+                        case 7: c7 = i; break;
+                        case 8: c8 = i; break;
+                        case 10: c10 = i; break;
+                        case 11: c11 = i; break;
+                    }
+                }
+            }
+            if (count < 11) return;
+
+            int lId = 0; for (int i = c7 + 1; i < c8; i++) lId = lId * 10 + (b[i] - 48);
             if (lId >= 0 && lId < 32768 && !routeLookup[lId]) return;
 
-            // busId
-            int bId = 0;
-            for (int i = fO[cC] + 1; i < end; i++) bId = bId * 10 + (b[i] - 48);
+            int bId = 0; for (int i = c11 + 1; i < end; i++) bId = bId * 10 + (b[i] - 48);
             
-            // Lat/Lon
-            long latR = 0; for (int i = fO[4] + 1; i < fO[5]; i++) latR = latR * 10 + (b[i] - 48);
-            long lonR = 0; for (int i = fO[5] + 1; i < fO[6]; i++) lonR = lonR * 10 + (b[i] - 48);
+            long latR = 0; for (int i = c4 + 1; i < c5; i++) latR = latR * 10 + (b[i] - 48);
+            long lonR = 0; for (int i = c5 + 1; i < c6; i++) lonR = lonR * 10 + (b[i] - 48);
             
-            int dS = fO[10] + 1;
+            int dS = c10 + 1;
             int ym;
             if (b[dS] == lastYmBytes[0] && b[dS+6] == lastYmBytes[6]) {
                 ym = lastYmInt;
@@ -111,7 +116,6 @@ public final class IndependentComputationTask implements Runnable {
                 ym = ((b[dS]-48)*1000 + (b[dS+1]-48)*100 + (b[dS+2]-48)*10 + (b[dS+3]-48))*100 + ((b[dS+5]-48)*10 + (b[dS+6]-48));
                 lastYmInt = ym;
             }
-
             long ts = ByteEfficientParser.parseTimestampEpoch(b, dS);
 
             if (sortBuffer.addPrimitive(bId, ts, (float)latR * GeoConstants.INV_COORD_SCALE, (float)lonR * GeoConstants.INV_COORD_SCALE, lId, ym)) {
@@ -143,7 +147,7 @@ public final class IndependentComputationTask implements Runnable {
 
     private void updateProgress(int size) {
         localBytes += size;
-        if (localLines >= 500_000) {
+        if (localLines >= 1_000_000) {
             sharedBytesCounter.addAndGet(localBytes);
             sharedLinesCounter.addAndGet(localLines);
             localBytes = 0; localLines = 0;

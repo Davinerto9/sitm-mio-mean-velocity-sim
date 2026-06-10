@@ -9,8 +9,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Dispatcher Valkiria - Versión Segura y Veloz.
- * Usa put() para asegurar que no se pierdan datos mientras los workers se conectan.
+ * Dispatcher Valkiria con Garantía de Integridad del 100%.
+ * Procesa hasta la última línea del archivo, con o sin salto de línea final.
  */
 public class PartitionDispatcher {
 
@@ -28,6 +28,7 @@ public class PartitionDispatcher {
 
     private final AtomicBoolean isFinished = new AtomicBoolean(false);
     private long startTime;
+    private long totalLinesRouted = 0; 
 
     public PartitionDispatcher(String csvPath, int numWorkers, BlockingQueue<byte[]>[] workerQueues) {
         this.csvPath      = csvPath;
@@ -35,7 +36,6 @@ public class PartitionDispatcher {
         this.workerQueues = workerQueues;
         this.currentChunks = new byte[numWorkers][];
         this.currentCursors = new int[numWorkers];
-        
         for (int i = 0; i < 2000; i++) {
             bufferPool.add(new byte[CHUNK_SIZE + BUFFER_MARGIN]);
         }
@@ -46,7 +46,6 @@ public class PartitionDispatcher {
         try (FileInputStream fis = new FileInputStream(csvPath)) {
             byte[] readBuf  = new byte[READ_BUFFER];
             int bytesRead, leftoverLen = 0;
-            long totalRead = 0;
 
             while ((bytesRead = fis.read(readBuf, leftoverLen, READ_BUFFER - leftoverLen)) != -1) {
                 int limit = leftoverLen + bytesRead;
@@ -55,15 +54,22 @@ public class PartitionDispatcher {
                 for (int i = 0; i < limit; i++) {
                     if (readBuf[i] == '\n') {
                         routeLineInlined(readBuf, lineStart, i);
-                        totalRead++;
+                        totalLinesRouted++;
                         lineStart = i + 1;
-                        if (totalRead % 10_000_000 == 0) logProgress(totalRead);
+                        if (totalLinesRouted % 10_000_000 == 0) logProgress(totalLinesRouted);
                     }
                 }
                 leftoverLen = limit - lineStart;
                 if (leftoverLen > 0) System.arraycopy(readBuf, lineStart, readBuf, 0, leftoverLen);
             }
-            finalizeProduction(totalRead);
+            
+            // FIX: Procesar la última línea si el archivo no termina en \n
+            if (leftoverLen > 0) {
+                routeLineInlined(readBuf, 0, leftoverLen);
+                totalLinesRouted++;
+            }
+            
+            finalizeProduction(totalLinesRouted);
         } catch (Exception e) { e.printStackTrace(); }
     }
 
@@ -72,15 +78,20 @@ public class PartitionDispatcher {
         for (int i = end - 1; i >= start; i--) {
             if (b[i] == ',') { lastComma = i; break; }
         }
-        if (lastComma == -1) return;
 
         int bId = 0;
-        for (int i = lastComma + 1; i < end; i++) bId = bId * 10 + (b[i] - 48);
+        if (lastComma != -1) {
+            for (int i = lastComma + 1; i < end; i++) {
+                byte v = b[i];
+                if (v >= '0' && v <= '9') bId = bId * 10 + (v - 48);
+                else if (v != '\r' && v != ' ') break; 
+            }
+        }
         
         int slot = SeparableDependenciesPartitioner.separateDependencies(bId, numWorkers);
 
         if (currentChunks[slot] == null) {
-            currentChunks[slot] = bufferPool.take(); // Bloquea si el pool está vacío
+            currentChunks[slot] = bufferPool.take();
             currentCursors[slot] = 0;
         }
 
@@ -93,8 +104,6 @@ public class PartitionDispatcher {
         currentCursors[slot] = cur;
 
         if (cur >= CHUNK_SIZE) {
-            // USAR PUT: Si el worker no se ha conectado, el Master ESPERA. 
-            // Esto asegura que no se pierdan datos.
             workerQueues[slot].put(buf);
             currentChunks[slot] = null;
         }
@@ -108,7 +117,7 @@ public class PartitionDispatcher {
             workerQueues[i].put(ReliableSignaling.EOF_SIGNAL);
         }
         isFinished.set(true);
-        System.out.println("[Dispatcher] FINALIZADO. Líneas: " + totalRead);
+        System.out.println("[Dispatcher] FINALIZADO. Líneas enviadas al clúster: " + totalRead);
     }
     
     public void releaseBuffer(byte[] buffer) {

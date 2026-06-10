@@ -46,7 +46,7 @@ public class WorkerMain {
                 t.start();
             }
 
-            // Logger DAEMON
+            // Logger DAEMON (Informa durante el proceso)
             long startT = System.currentTimeMillis();
             Thread logger = new Thread(() -> {
                 while (true) {
@@ -81,11 +81,20 @@ public class WorkerMain {
             }
 
             pullLatch.await();
+            // Inyectar EOF a los hilos de cómputo
             for (int i = 0; i < numThreads; i++) chunkQueue.put(ReliableSignaling.EOF_SIGNAL);
+            
+            // Esperar a que el cómputo termine
             for (Thread t : threads) t.join();
 
+            // LOG FINAL (No-Daemon): Garantiza que el usuario vea el conteo real al 100%
+            System.out.printf("[%s] >>> TOTAL FINAL PROCESADO: %,d líneas <<<%n", workerId, totalLines.get());
+
+            // Enviar resultados
             master.submitResult(workerId, ResultAggregator.aggregate(tasks));
-            System.out.println("[" + workerId + "] FINALIZADO EXITOSAMENTE.");
+            System.out.println("[" + workerId + "] RESULTADOS ENVIADOS. CERRANDO...");
+            
+            // Cierre ordenado
             System.exit(0);
 
         } catch (java.lang.Exception e) { e.printStackTrace(); }
