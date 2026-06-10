@@ -4,14 +4,15 @@ import MIO.*;
 import co.sitm.master.engine.PartitionDispatcher;
 import co.sitm.protocol.ReliableSignaling;
 import com.zeroc.Ice.Current;
+import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 
 /**
- * MasterCoordinator con COMPRESIÓN EN PARALELO.
- * La compresión ocurre en los hilos de Ice, no en el lector de disco.
+ * MasterCoordinator de Alto Rendimiento.
+ * Arregla el bug de desconexión prematura de los workers.
  */
 public class MasterCoordinatorI implements MasterCoordinator {
 
@@ -28,7 +29,6 @@ public class MasterCoordinatorI implements MasterCoordinator {
     private final CountDownLatch startupLatch;
     private final Set<Integer> registeredIndices = ConcurrentHashMap.newKeySet();
     
-    // COMPRESIÓN PARALELA: Un compresor por hilo de Ice
     private static final ThreadLocal<Deflater> DEFLATERS = ThreadLocal.withInitial(() -> new Deflater(Deflater.BEST_SPEED));
     private static final ThreadLocal<byte[]> COMPRESS_BUFS = ThreadLocal.withInitial(() -> new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 2]);
 
@@ -42,7 +42,7 @@ public class MasterCoordinatorI implements MasterCoordinator {
         this.workerQueues = new ArrayBlockingQueue[numWorkers];
         
         for (int i = 0; i < numWorkers; i++) {
-            workerQueues[i] = new ArrayBlockingQueue<>(200);
+            workerQueues[i] = new ArrayBlockingQueue<>(500); // Mayor buffer para absorber picos
         }
         
         this.dispatcher = new PartitionDispatcher(csvPath, numWorkers, workerQueues);
@@ -51,7 +51,7 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
     private void loadActiveRoutes(String path) {
         if (path == null) return;
-        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(path))) {
+        try (BufferedReader br = new BufferedReader(new FileReader(path))) {
             br.readLine();
             String line;
             while ((line = br.readLine()) != null) {
@@ -82,12 +82,15 @@ public class MasterCoordinatorI implements MasterCoordinator {
         if (startupLatch.getCount() > 0) return ReliableSignaling.MASTER_BUSY_SIGNAL;
 
         try {
-            byte[] rawChunk = workerQueues[workerIndex].poll(500, TimeUnit.MILLISECONDS);
+            byte[] rawChunk = workerQueues[workerIndex].poll(200, TimeUnit.MILLISECONDS);
             
-            if (rawChunk == null && dispatcher.isFinished()) return ReliableSignaling.EOF_SIGNAL;
-            if (rawChunk == null || ReliableSignaling.isEOF(rawChunk)) return rawChunk;
+            // FIX CRITICO: Si no hay datos, pero no hemos terminado, devolver BUSY.
+            // Si devolvemos null, Ice envía byte[0] y el Worker cree que es EOF.
+            if (rawChunk == null) {
+                return dispatcher.isFinished() ? ReliableSignaling.EOF_SIGNAL : ReliableSignaling.MASTER_BUSY_SIGNAL;
+            }
+            if (ReliableSignaling.isEOF(rawChunk)) return rawChunk;
 
-            // Pattern: Parallel Compression
             Deflater deflater = DEFLATERS.get();
             byte[] compressBuf = COMPRESS_BUFS.get();
             
@@ -96,7 +99,6 @@ public class MasterCoordinatorI implements MasterCoordinator {
             deflater.finish();
             int size = deflater.deflate(compressBuf);
             
-            // LIBERAR BUFFER AL POOL (Crucial para estabilidad)
             dispatcher.releaseBuffer(rawChunk);
             
             return Arrays.copyOf(compressBuf, size);
@@ -121,9 +123,7 @@ public class MasterCoordinatorI implements MasterCoordinator {
     public void heartbeat(String workerId, Current current) {}
 
     @Override
-    public void reportError(String workerId, String errorMessage, Current current) {
-        System.err.println("[Master] Worker error: " + errorMessage);
-    }
+    public void reportError(String workerId, String errorMessage, Current current) {}
 
     private void printFinalReport() {
         long duration = System.currentTimeMillis() - startTime;
@@ -144,7 +144,7 @@ public class MasterCoordinatorI implements MasterCoordinator {
             String[] parts = key.split("_");
             int id = Integer.parseInt(parts[0]);
             System.out.printf("%-10d %-15s %-10s %-16.2f %,d%n", 
-                id, routeNames.getOrDefault(id, "N/A"), parts[1], (stats.sumSpeed / stats.count), stats.count);
+                id, routeNames.getOrDefault(id, "N/A"), parts[1], (stats.sumSpeed / (float)stats.count), stats.count);
         });
     }
 }

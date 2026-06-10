@@ -12,8 +12,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Inflater;
 
 /**
- * Computation Engine de Ultra-Alto Rendimiento.
- * Procesa chunks comprimidos con cero allocación de objetos.
+ * Task del Worker 100% NATIVA FLOAT.
+ * Optimizada para evitar cualquier overhead de memoria o CPU.
  */
 public final class IndependentComputationTask implements Runnable {
 
@@ -34,7 +34,7 @@ public final class IndependentComputationTask implements Runnable {
     private int    lastYmInt   = 0;
     
     private final Inflater inflater = new Inflater();
-    private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 5];
+    private final byte[] decompressBuf = new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 8];
 
     private long localBytes = 0L;
     private long localLines = 0L;
@@ -121,11 +121,11 @@ public final class IndependentComputationTask implements Runnable {
         int[] ym = sortBuffer.getYm(busId);
 
         for (int i = 1; i < size; i++) {
-            // El calculator ahora devuelve double[], lo convertimos a float in-place
-            double[] res = calculator.calculateSegment(ts[i-1], (double)lat[i-1], (double)lon[i-1], lid[i-1], ts[i], (double)lat[i], (double)lon[i], lid[i]);
+            // Llamada FLOAT pura - Sin conversiones
+            float[] res = calculator.calculateSegment(ts[i-1], lat[i-1], lon[i-1], lid[i-1], ts[i], lat[i], lon[i], lid[i]);
             if (res != null) {
                 long key = ((long)lid[i] << 32) | ym[i];
-                putResult(key, (float)res[0]);
+                putResult(key, res[0]);
             }
         }
         
