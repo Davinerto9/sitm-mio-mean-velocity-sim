@@ -1,6 +1,9 @@
 package co.sitm.master;
 
 import MIO.*;
+import co.sitm.master.engine.PartitionDispatcher;
+import co.sitm.partition.SeparableDependenciesPartitioner;
+import co.sitm.protocol.ReliableSignaling;
 import co.sitm.util.FastCsvParser;
 import com.zeroc.Ice.Current;
 import java.io.*;
@@ -16,14 +19,13 @@ public class MasterCoordinatorI implements MasterCoordinator {
     private final Set<Integer> activeRoutes = new HashSet<>();
     
     private final BlockingQueue<byte[]>[] workerQueues;
-    private final ByteArrayOutputStream[] chunkBuffers;
+    private final PartitionDispatcher dispatcher;
     
     private final Map<String, Map<String, RouteMonthStats>> finalResults = new ConcurrentHashMap<>();
     private final AtomicInteger workersFinished = new AtomicInteger(0);
     private final CountDownLatch startupLatch;
     private final Set<Integer> registeredIndices = ConcurrentHashMap.newKeySet();
     
-    private volatile boolean fileReadFinished = false;
     private long startTime;
 
     @SuppressWarnings("unchecked")
@@ -31,14 +33,13 @@ public class MasterCoordinatorI implements MasterCoordinator {
         this.csvPath = csvPath;
         this.numWorkers = numWorkers;
         this.startupLatch = new CountDownLatch(numWorkers);
-        this.workerQueues = new LinkedBlockingQueue[numWorkers];
-        this.chunkBuffers = new ByteArrayOutputStream[numWorkers];
+        this.workerQueues = new ArrayBlockingQueue[numWorkers];
         
         for (int i = 0; i < numWorkers; i++) {
-            workerQueues[i] = new LinkedBlockingQueue<>(200);
-            chunkBuffers[i] = new ByteArrayOutputStream(1024 * 1024);
+            workerQueues[i] = new ArrayBlockingQueue<>(200);
         }
         
+        this.dispatcher = new PartitionDispatcher(csvPath, numWorkers, workerQueues);
         loadActiveRoutes(routesPath);
     }
 
@@ -66,84 +67,31 @@ public class MasterCoordinatorI implements MasterCoordinator {
             try {
                 System.out.println("[Master] WAITING FOR " + numWorkers + " WORKERS...");
                 startupLatch.await();
-                System.out.println("[Master] CLUSTER READY. STARTING ENGINE.");
+                System.out.println("[Master] CLUSTER READY. STARTING ENGINE (Separable Dependencies).");
                 this.startTime = System.currentTimeMillis();
-                produceChunks();
+                dispatcher.start(this.startTime);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }).start();
     }
 
-    private void produceChunks() {
-        try (FileInputStream fis = new FileInputStream(csvPath)) {
-            byte[] buffer = new byte[1024 * 1024];
-            byte[] lineBuffer = new byte[8192];
-            int linePos = 0, bytesRead;
-            long totalRead = 0;
-
-            while ((bytesRead = fis.read(buffer)) != -1) {
-                for (int i = 0; i < bytesRead; i++) {
-                    byte b = buffer[i];
-                    if (b == '\n' || b == '\r') {
-                        if (linePos > 0) {
-                            processLine(lineBuffer, linePos);
-                            totalRead++;
-                            linePos = 0;
-                            if (totalRead % 10000000 == 0) {
-                                double elapsed = (System.currentTimeMillis() - startTime) / 1000.0;
-                                System.out.printf("[Master] Status: %,d lines | Speed: ~%.2f MB/s%n", 
-                                    totalRead, (totalRead * 120.0 / 1024 / 1024) / elapsed);
-                            }
-                        }
-                    } else if (linePos < lineBuffer.length) {
-                        lineBuffer[linePos++] = b;
-                    }
-                }
-            }
-            for (int i = 0; i < numWorkers; i++) {
-                if (chunkBuffers[i].size() > 0) workerQueues[i].put(chunkBuffers[i].toByteArray());
-                workerQueues[i].put(new byte[0]); // EOF signal
-            }
-            fileReadFinished = true;
-            System.out.println("[Master] DISK READ COMPLETE. Total: " + totalRead);
-        } catch (Exception e) { e.printStackTrace(); }
-    }
-
-    private void processLine(byte[] line, int len) throws InterruptedException {
-        int lastComma = -1;
-        for (int i = len - 1; i >= 0; i--) if (line[i] == ',') { lastComma = i; break; }
-        if (lastComma == -1) return;
-
-        int busId = FastCsvParser.parseFastInt(line, lastComma + 1, len);
-        int slot = Math.abs(busId % numWorkers);
-        
-        ByteArrayOutputStream bos = chunkBuffers[slot];
-        bos.write(line, 0, len); bos.write('\n');
-
-        if (bos.size() >= 1024 * 1024) {
-            workerQueues[slot].put(bos.toByteArray());
-            bos.reset();
-        }
-    }
-
     @Override
     public byte[] pullChunk(int workerIndex, Current current) {
-        // NO BLOQUEAR AQUÍ. Si el clúster no está listo, devolver señal de espera.
+        // Pattern: Producer-Consumer (Figura 3.16)
         if (startupLatch.getCount() > 0) {
-            return new byte[]{0x01}; 
+            return ReliableSignaling.MASTER_BUSY_SIGNAL; 
         }
 
         try {
-            // Intentar sacar de la cola con un timeout pequeño
             byte[] chunk = workerQueues[workerIndex].poll(500, TimeUnit.MILLISECONDS);
             
-            if (chunk == null && fileReadFinished) return new byte[0];
-            if (chunk == null) return new byte[]{0x01}; 
+            if (chunk == null && dispatcher.isFinished()) return ReliableSignaling.EOF_SIGNAL;
+            if (chunk == null) return ReliableSignaling.MASTER_BUSY_SIGNAL; 
             
             return chunk;
         } catch (InterruptedException e) {
-            return new byte[0];
+            return ReliableSignaling.EOF_SIGNAL;
         }
     }
 
