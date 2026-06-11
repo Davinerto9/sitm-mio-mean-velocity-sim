@@ -57,18 +57,18 @@ public class MasterCoordinatorI implements MasterCoordinator {
         } catch (Exception e) { e.printStackTrace(); }
     }
 
-    public void startProducing() {
+    public void launchMasterLoop() {
         new Thread(() -> {
             System.out.println("[Master] STARTING ENGINE IMMEDIATELY (Zero-Wait Mode).");
             this.startTime = System.currentTimeMillis();
-            dispatcher.start(this.startTime);
+            dispatcher.launchMasterLoop(this.startTime);
         }).start();
     }
 
     @Override
-    public byte[] pullChunk(int workerIndex, Current current) {
+    public byte[] getTask(int workerIndex, Current current) {
         try {
-            byte[] rawChunk = workerQueues[workerIndex].poll();
+            byte[] rawChunk = dequeueTask(workerIndex);
             if (rawChunk == null) {
                 return dispatcher.isFinished() ? ReliableSignaling.EOF_SIGNAL : ReliableSignaling.MASTER_BUSY_SIGNAL;
             }
@@ -85,6 +85,13 @@ public class MasterCoordinatorI implements MasterCoordinator {
         } catch (Exception e) { return ReliableSignaling.EOF_SIGNAL; }
     }
 
+    /**
+     * dequeueTask(): Consumo de datos desde el buffer compartido por parte de los Workers (Figura 3.16).
+     */
+    private byte[] dequeueTask(int workerIndex) {
+        return workerQueues[workerIndex].poll();
+    }
+
     @Override
     public int[] registerWorker(String workerId, int workerIndex, Current current) {
         registeredIndices.add(workerIndex);
@@ -93,7 +100,7 @@ public class MasterCoordinatorI implements MasterCoordinator {
     }
 
     @Override
-    public void submitResult(String workerId, Map<String, RouteMonthStats> results, Current current) {
+    public void addPartialResult(String workerId, Map<String, RouteMonthStats> results, Current current) {
         finalResults.put(workerId, results);
         if (workersFinished.incrementAndGet() == numWorkers) {
             new Thread(() -> {

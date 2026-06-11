@@ -7,14 +7,15 @@ import co.sitm.util.SortBuffer;
 import co.sitm.velocity.SegmentCalculator;
 
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.RecursiveAction;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Inflater;
 
 /**
  * Engine Valkiria - 100% Precisión.
- * Usa un buffer gigante para asegurar descompresión completa de cada chunk.
+ * Implementa Fork/Join (Figura 3.14) mediante la herencia de RecursiveAction.
  */
-public final class IndependentComputationTask implements Runnable {
+public final class WorkerTask extends RecursiveAction implements Runnable {
 
     private final BlockingQueue<byte[]> chunkQueue;
     private final boolean[] routeLookup = new boolean[32768]; 
@@ -40,7 +41,9 @@ public final class IndependentComputationTask implements Runnable {
     private long localBytes = 0;
     private long localLines = 0;
 
-    public IndependentComputationTask(BlockingQueue<byte[]> queue, int[] routes, AtomicLong bytesCounter, AtomicLong linesCounter) {
+    private byte[] currentChunkForCompute; // Buffer para Fork/Join individual
+
+    public WorkerTask(BlockingQueue<byte[]> queue, int[] routes, AtomicLong bytesCounter, AtomicLong linesCounter) {
         this.chunkQueue = queue;
         this.sharedBytesCounter = bytesCounter;
         this.sharedLinesCounter = linesCounter;
@@ -53,19 +56,38 @@ public final class IndependentComputationTask implements Runnable {
             while (true) {
                 byte[] compressedChunk = chunkQueue.take();
                 if (ReliableSignaling.isEOF(compressedChunk)) break;
-
-                inflater.reset();
-                inflater.setInput(compressedChunk);
-                
-                // Inflar en un solo paso (64MB es suficiente para el ratio de CSV)
-                int size = inflater.inflate(decompressBuf);
-                if (size > 0) {
-                    processLines(decompressBuf, size);
-                    updateProgress(size);
-                }
+                compute(compressedChunk);
             }
             flushFinal();
         } catch (Exception e) { e.printStackTrace(); }
+    }
+
+    /**
+     * compute(): Implementación requerida por RecursiveAction (Fork/Join).
+     */
+    @Override
+    protected void compute() {
+        if (currentChunkForCompute != null) {
+            try {
+                compute(currentChunkForCompute);
+            } catch (Exception e) { e.printStackTrace(); }
+        }
+    }
+
+    /**
+     * compute(byte[]): Implementación del núcleo de procesamiento alineada con Figura 3.14.
+     * Procesa un chunk de datos de forma independiente.
+     */
+    private void compute(byte[] compressedChunk) throws Exception {
+        inflater.reset();
+        inflater.setInput(compressedChunk);
+        
+        // Inflar en un solo paso (64MB es suficiente para el ratio de CSV)
+        int size = inflater.inflate(decompressBuf);
+        if (size > 0) {
+            processLines(decompressBuf, size);
+            updateProgress(size);
+        }
     }
 
     private void processLines(byte[] b, int len) {

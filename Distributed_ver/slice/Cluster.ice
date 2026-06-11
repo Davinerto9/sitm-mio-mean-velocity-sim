@@ -18,10 +18,10 @@ module MIO {
     interface MasterCoordinator {
         // Workers call this to pull a data chunk from their dedicated queue.
         // Returns an empty sequence if EOF is reached.
-        ByteSeq pullChunk(int workerIndex);
+        ByteSeq getTask(int workerIndex);
 
         IntSeq registerWorker(string workerId, int workerIndex);
-        void submitResult(string workerId, PartialResults results);
+        void addPartialResult(string workerId, PartialResults results);
         void heartbeat(string workerId);
         void reportError(string workerId, string errorMessage);
     };

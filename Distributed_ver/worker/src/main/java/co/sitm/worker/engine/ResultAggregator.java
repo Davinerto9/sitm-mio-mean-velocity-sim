@@ -14,11 +14,11 @@ public final class ResultAggregator {
      * Consolida los resultados de todas las tareas.
      * Usa StringBuilder para evitar la lentitud de String.format.
      */
-    public static Map<String, RouteMonthStats> aggregate(Iterable<IndependentComputationTask> tasks) {
+    public static Map<String, RouteMonthStats> aggregate(Iterable<WorkerTask> tasks) {
         Map<String, RouteMonthStats> finalResults = new HashMap<>(16384);
         StringBuilder sb = new StringBuilder(32);
 
-        for (IndependentComputationTask task : tasks) {
+        for (WorkerTask task : tasks) {
             long[] keys = task.getResultKeys();
             float[] speeds = task.getResultSpeeds();
             float[] counts = task.getResultCounts();

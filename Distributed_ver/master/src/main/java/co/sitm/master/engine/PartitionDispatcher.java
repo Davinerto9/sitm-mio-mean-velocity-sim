@@ -41,7 +41,7 @@ public class PartitionDispatcher {
         }
     }
 
-    public void start(long startTime) {
+    public void launchMasterLoop(long startTime) {
         this.startTime = startTime;
         try (FileInputStream fis = new FileInputStream(csvPath)) {
             byte[] readBuf  = new byte[READ_BUFFER];
@@ -53,7 +53,7 @@ public class PartitionDispatcher {
                 
                 for (int i = 0; i < limit; i++) {
                     if (readBuf[i] == '\n') {
-                        routeLineInlined(readBuf, lineStart, i);
+                        createTask(readBuf, lineStart, i);
                         totalLinesRouted++;
                         lineStart = i + 1;
                         if (totalLinesRouted % 10_000_000 == 0) logProgress(totalLinesRouted);
@@ -65,7 +65,7 @@ public class PartitionDispatcher {
             
             // FIX: Procesar la última línea si el archivo no termina en \n
             if (leftoverLen > 0) {
-                routeLineInlined(readBuf, 0, leftoverLen);
+                createTask(readBuf, 0, leftoverLen);
                 totalLinesRouted++;
             }
             
@@ -73,7 +73,7 @@ public class PartitionDispatcher {
         } catch (Exception e) { e.printStackTrace(); }
     }
 
-    private void routeLineInlined(byte[] b, int start, int end) throws InterruptedException {
+    private void createTask(byte[] b, int start, int end) throws InterruptedException {
         int lastComma = -1;
         for (int i = end - 1; i >= start; i--) {
             if (b[i] == ',') { lastComma = i; break; }
@@ -104,17 +104,24 @@ public class PartitionDispatcher {
         currentCursors[slot] = cur;
 
         if (cur >= CHUNK_SIZE) {
-            workerQueues[slot].put(buf);
+            enqueueTask(slot, buf);
             currentChunks[slot] = null;
         }
+    }
+
+    /**
+     * enqueueTask(): Producción de datos para el buffer compartido (Figura 3.16).
+     */
+    private void enqueueTask(int slot, byte[] buf) throws InterruptedException {
+        workerQueues[slot].put(buf);
     }
 
     private void finalizeProduction(long totalRead) throws InterruptedException {
         for (int i = 0; i < numWorkers; i++) {
             if (currentChunks[i] != null && currentCursors[i] > 0) {
-                workerQueues[i].put(currentChunks[i]);
+                enqueueTask(i, currentChunks[i]);
             }
-            workerQueues[i].put(ReliableSignaling.EOF_SIGNAL);
+            enqueueTask(i, ReliableSignaling.EOF_SIGNAL);
         }
         isFinished.set(true);
         System.out.println("[Dispatcher] FINALIZADO. Líneas enviadas al clúster: " + totalRead);

@@ -2,7 +2,7 @@ package co.sitm.worker;
 
 import MIO.*;
 import co.sitm.protocol.ReliableSignaling;
-import co.sitm.worker.engine.IndependentComputationTask;
+import co.sitm.worker.engine.WorkerTask;
 import co.sitm.worker.engine.ResultAggregator;
 import com.zeroc.Ice.*;
 
@@ -35,11 +35,11 @@ public class WorkerMain {
             AtomicLong totalLines = new AtomicLong(0);
             int numThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
 
-            List<IndependentComputationTask> tasks = new ArrayList<>(numThreads);
+            List<WorkerTask> tasks = new ArrayList<>(numThreads);
             List<Thread> threads = new ArrayList<>(numThreads);
 
             for (int i = 0; i < numThreads; i++) {
-                IndependentComputationTask task = new IndependentComputationTask(chunkQueue, routesArray, totalBytes, totalLines);
+                WorkerTask task = new WorkerTask(chunkQueue, routesArray, totalBytes, totalLines);
                 tasks.add(task);
                 Thread t = new Thread(task, workerId + "-engine-" + i);
                 threads.add(t);
@@ -61,13 +61,13 @@ public class WorkerMain {
             logger.setDaemon(true);
             logger.start();
 
-            // MULTI-PULL LOOP
+            // MULTI-PULL LOOP (TaskRequesters)
             CountDownLatch pullLatch = new CountDownLatch(2);
             for (int i = 0; i < 2; i++) {
-                new Thread(() -> {
+                Thread requester = new Thread(() -> {
                     while (true) {
                         try {
-                            byte[] chunk = master.pullChunk(workerIndex);
+                            byte[] chunk = master.getTask(workerIndex);
                             if (ReliableSignaling.isEOF(chunk)) break;
                             if (ReliableSignaling.isWaitSignal(chunk)) {
                                 java.lang.Thread.sleep(5);
@@ -77,7 +77,8 @@ public class WorkerMain {
                         } catch (java.lang.Exception e) { try { java.lang.Thread.sleep(500); } catch (java.lang.Exception ignored) {} }
                     }
                     pullLatch.countDown();
-                }).start();
+                }, workerId + "-TaskRequester-" + i);
+                requester.start();
             }
 
             pullLatch.await();
@@ -91,7 +92,7 @@ public class WorkerMain {
             System.out.printf("[%s] >>> TOTAL FINAL PROCESADO: %,d líneas <<<%n", workerId, totalLines.get());
 
             // Enviar resultados
-            master.submitResult(workerId, ResultAggregator.aggregate(tasks));
+            master.addPartialResult(workerId, ResultAggregator.aggregate(tasks));
             System.out.println("[" + workerId + "] RESULTADOS ENVIADOS. CERRANDO...");
             
             // Cierre ordenado

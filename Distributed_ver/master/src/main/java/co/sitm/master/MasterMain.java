@@ -31,10 +31,10 @@ public class MasterMain {
             adapter.activate();
             
             System.out.println("[Master] Ready on port 10000. Expected workers: " + numWorkers);
-            
+
             // Start the producer thread
-            servant.startProducing();
-            
+            servant.launchMasterLoop();
+
             communicator.waitForShutdown();
         } catch (java.lang.Exception e) {
             e.printStackTrace();
