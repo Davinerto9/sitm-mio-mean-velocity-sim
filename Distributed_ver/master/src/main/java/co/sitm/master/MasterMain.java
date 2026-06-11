@@ -28,6 +28,9 @@ public class MasterMain {
             
             MasterCoordinatorI servant = new MasterCoordinatorI(csvPath, numWorkers, routesPath);
             adapter.add(servant, Util.stringToIdentity("Master"));
+            TrajectoryQueueServant vizQueue = new TrajectoryQueueServant();
+            adapter.add(vizQueue, Util.stringToIdentity("TrajectoryQueue"));
+            servant.setVizQueue(vizQueue);
             adapter.activate();
             
             System.out.println("[Master] Ready on port 10000. Expected workers: " + numWorkers);

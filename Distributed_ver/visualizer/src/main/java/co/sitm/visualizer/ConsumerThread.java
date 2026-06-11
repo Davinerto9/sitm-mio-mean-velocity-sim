@@ -8,27 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/**
- * «component» ConsumerThread  —  Estación del operador CCO
- *
- * CONSUMIDOR del patrón Asynchronous Queuing.
- *
- * Clave para NF-03 — «la interfaz no debe congelarse»:
- *  - Corre en un hilo de fondo completamente separado del EDT (Swing)
- *    y del hilo JavaFX. Nunca llama webEngine.executeScript() ni
- *    ningún método de UI.
- *  - Solo escribe en QueryState (modelo compartido con RenderPump)
- *    usando el monitor del objeto como única sincronización.
- *  - Hace dequeue() con timeout acotado; si la cola está vacía
- *    (batch.seq == -1) simplemente reintenta sin busy-wait.
- *  - Cuando recibe el lote centinela (last == true), marca el estado
- *    como terminado, registra el tiempo total y notifica a un listener.
- *
- * Separación con RenderPump:
- *  ConsumerThread escribe el MODELO.
- *  RenderPump lee el modelo y actualiza la VISTA.
- *  El modelo es el único punto de contacto entre ambos.
- */
+
 public class ConsumerThread implements Runnable {
 
     private final TrajectoryQueuePrx queue;
@@ -41,10 +21,6 @@ public class ConsumerThread implements Runnable {
         this.onDone = onDone;
     }
 
-    /**
-     * Inicia el consumidor como hilo de fondo (daemon).
-     * Un hilo daemon no impide que la JVM cierre al salir la GUI.
-     */
     public void start() {
         Thread t = new Thread(this, "consumer-" + state.routeName);
         t.setDaemon(true);
@@ -56,7 +32,6 @@ public class ConsumerThread implements Runnable {
         while (true) {
             PointBatch batch;
             try {
-                // 800 ms de espera: no bloquea el pool de hilos del servidor Ice
                 batch = queue.dequeue(state.queryId, 800);
             } catch (Exception e) {
                 System.err.printf("[consumer %s] error: %s%n", state.routeName, e.getMessage());
@@ -65,7 +40,6 @@ public class ConsumerThread implements Runnable {
                 return;
             }
 
-            // Lote de sondeo vacío (seq == -1): aún no hay datos, reintentar
             if (batch.seq == -1) continue;
 
             if (batch.points.length > 0) {
@@ -83,8 +57,6 @@ public class ConsumerThread implements Runnable {
             }
         }
     }
-
-    // ── privado ──────────────────────────────────────────────────────────
 
     private void writeToModel(GeoPoint[] points) {
         synchronized (state) {

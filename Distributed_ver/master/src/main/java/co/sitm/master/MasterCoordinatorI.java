@@ -2,6 +2,7 @@ package co.sitm.master;
 
 import MIO.*;
 import co.sitm.master.engine.PartitionDispatcher;
+import co.sitm.master.viz.VizScanner;
 import co.sitm.protocol.ReliableSignaling;
 import com.zeroc.Ice.Current;
 import java.io.*;
@@ -22,6 +23,8 @@ public class MasterCoordinatorI implements MasterCoordinator {
     private final Map<String, Map<String, RouteMonthStats>> finalResults = new ConcurrentHashMap<>();
     private final Set<Integer> finishedWorkerIndices = ConcurrentHashMap.newKeySet();
     private final Set<Integer> registeredIndices = ConcurrentHashMap.newKeySet();
+    private volatile TrajectoryQueueServant vizQueue = null;
+    public void setVizQueue(TrajectoryQueueServant q) { this.vizQueue = q; }
     
     private static final ThreadLocal<Deflater> DEFLATERS = ThreadLocal.withInitial(() -> new Deflater(1));
     private static final ThreadLocal<byte[]> COMPRESS_BUFS = ThreadLocal.withInitial(() -> new byte[ReliableSignaling.GUARANTEED_CHUNK_SIZE * 2]);
@@ -124,6 +127,22 @@ public class MasterCoordinatorI implements MasterCoordinator {
         }
     }
 
+    @Override
+    public String requestTrajectory(int lineId, long fromTs, long toTs, Current current) {
+        if (vizQueue == null) {
+            System.err.println("[Master] requestTrajectory: vizQueue no inicializada");
+            return "";
+        }
+        String queryId = java.util.UUID.randomUUID().toString();
+        VizScanner scanner = new VizScanner(queryId, csvPath, lineId, fromTs, toTs, vizQueue);
+        Thread t = new Thread(scanner, "VizScanner-" + queryId.substring(0, 8));
+        t.setDaemon(true);
+        t.start();
+        System.out.printf("[Master] Viz query %s iniciada (lineId=%d)%n",
+                queryId.substring(0, 8), lineId);
+        return queryId;
+    }
+
     @Override public void heartbeat(String workerId, Current current) {}
     @Override public void reportError(String workerId, String errorMessage, Current current) {}
 
@@ -161,8 +180,8 @@ public class MasterCoordinatorI implements MasterCoordinator {
                 double avgGlobal = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) : 0.0;
                 pwGlobal.printf("%d,%s,%.4f,%d%n", id, name, avgGlobal, stats.count);
             });
-            System.out.println("   TOTAL SEGMENTOS VÁLIDOS: " + String.format("%,d", totalSegmentsProcessed));
-            System.out.println("   EXPORTACIÓN EXITOSA: " + resultsPath);
+            System.out.println("   TOTAL SEGMENTOS VALIDOS: " + String.format("%,d", totalSegmentsProcessed));
+            System.out.println("   EXPORTACION EXITOSA: " + resultsPath);
         } catch (IOException e) { e.printStackTrace(); }
     }
 }

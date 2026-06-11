@@ -34,8 +34,8 @@ public class WorkerMain {
             AtomicLong totalBytes = new AtomicLong(0);
             AtomicLong totalLines = new AtomicLong(0);
             
-            // FIX CRÍTICO: En una arquitectura "Separable Dependencies", el Worker DEBE tener 1 solo hilo 
-            // de cómputo para evitar la fragmentación del estado del SortBuffer.
+            // FIX CRITICO: En una arquitectura "Separable Dependencies", el Worker DEBE tener 1 solo hilo 
+            // de computo para evitar la fragmentación del estado del SortBuffer.
             // Para escalar en multinúcleo, lanzar múltiples instancias de este proceso Worker.
             int numThreads = 1;
 

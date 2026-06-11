@@ -21,49 +21,27 @@ import java.util.*;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * «component» BusSimulationApp  —  Estación del operador CCO
- *
- * Responsabilidades:
- *  1. Construir la UI Swing + WebView (map.html).
- *  2. Recibir la petición del operador ("Cargar recorridos T31, P10B")
- *     y lanzar una QueryState + ConsumerThread por cada ruta.
- *  3. Arrancar el RenderPump que proyecta el modelo al mapa.
- *  4. Gestionar la reproducción de la simulación (animación de buses).
- *
- * Lo que esta clase NO hace:
- *  - NO hace dequeue() directamente. Eso es ConsumerThread.
- *  - NO escribe en el DOM de Leaflet directamente. Eso es RenderPump.
- *
- * El diagrama de deployment muestra:
- *   BusSimulationApp → (crea) → ConsumerThread → (drena) → TrajectoryQueueServant
- *   BusSimulationApp → (crea) → RenderPump     → (lee)   → QueryState → Leaflet
- */
+
 public class BusSimulationApp extends JFrame {
 
     static final String[] PALETTE = {"#e74c3c", "#8e44ad", "#1d9e75", "#d35400", "#0c447c"};
     static final double LAT_TO_M = 110_574.0;
     static final double LON_TO_M = 111_320.0 * Math.cos(Math.toRadians(3.42));
 
-    // ── dependencias externas ───────────────────────────────────────────
     private final MasterCoordinatorPrx coordinator;
     private final TrajectoryQueuePrx queue;
     private final String linesCsvPath;
 
-    // ── catálogo de rutas ────────────────────────────────────────────────
     private final Map<Integer, String> routeNames = new HashMap<>();
     private final Map<String, Integer> routeIds   = new HashMap<>();
 
-    // ── modelo compartido entre ConsumerThread y RenderPump ─────────────
     private final ConcurrentHashMap<String, QueryState> activeQueries = new ConcurrentHashMap<>();
 
-    // ── componentes internos ─────────────────────────────────────────────
     private WebEngine webEngine;
     private RenderPump renderPump;
     private final JFXPanel jfxPanel = new JFXPanel();
     private boolean isMapLoaded = false;
 
-    // ── estado de reproducción (simulación de buses) ─────────────────────
     private final Map<Integer, List<QueryState.DataPoint>> busTrajectories = new HashMap<>();
     private final List<Long> timeline = new ArrayList<>();
     private int currentTimeIndex = 0;
@@ -104,14 +82,12 @@ public class BusSimulationApp extends JFrame {
         Platform.runLater(this::initWebView);
 
         // Reproducción animada de buses (igual que la versión monolítica)
-        new Timer(300, e -> { if (isPlaying && !timeline.isEmpty()
+        new javax.swing.Timer(300, e -> { if (isPlaying && !timeline.isEmpty()
                 && currentTimeIndex < timeline.size() - 1) {
             currentTimeIndex++;
             refreshPlayback();
         }}).start();
     }
-
-    // ── lanzamiento de consultas distribuidas ────────────────────────────
 
     public void launchQueries(String routesText, String fromText, String toText) {
         long fromTs = parseDate(fromText, false);
@@ -161,10 +137,6 @@ public class BusSimulationApp extends JFrame {
         // ¿Terminaron todas?  La comprobación la hace el RenderPump en su tick.
     }
 
-    /**
-     * Llamado en el hilo del Timer de RenderPump cuando ALL queries are done.
-     * Se ejecuta en el EDT de Swing (Timer Swing).
-     */
     private void onAllQueriesDone() {
         if (renderPump != null) renderPump.stop();
 
@@ -238,8 +210,6 @@ public class BusSimulationApp extends JFrame {
         }
         return 0.0;
     }
-
-    // ── construcción de UI ────────────────────────────────────────────────
 
     private void buildUi() {
         setLayout(new BorderLayout());
@@ -359,5 +329,14 @@ public class BusSimulationApp extends JFrame {
         JLabel l = new JLabel(text); l.setForeground(Color.WHITE); panel.add(l);
     }
 
-    private record Station(String name, double lat, double lon) {}
+    private static class Station {
+        final String name;
+        final double lat;
+        final double lon;
+        Station(String name, double lat, double lon) {
+            this.name = name;
+            this.lat = lat;
+            this.lon = lon;
+        }
+    }
 }
