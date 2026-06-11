@@ -11,10 +11,7 @@ import java.util.concurrent.RecursiveAction;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.Inflater;
 
-/**
- * Engine Valkiria - 100% Precisión.
- * Implementa Fork/Join (Figura 3.14) mediante la herencia de RecursiveAction.
- */
+
 public final class WorkerTask extends RecursiveAction implements Runnable {
 
     private final BlockingQueue<byte[]> chunkQueue;

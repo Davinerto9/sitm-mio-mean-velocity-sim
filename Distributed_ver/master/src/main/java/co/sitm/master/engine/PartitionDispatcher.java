@@ -8,10 +8,6 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Dispatcher Valkiria con Garantía de Integridad del 100%.
- * Procesa hasta la última línea del archivo, con o sin salto de línea final.
- */
 public class PartitionDispatcher {
 
     private static final int BUFFER_MARGIN = 16384;
@@ -63,7 +59,6 @@ public class PartitionDispatcher {
                 if (leftoverLen > 0) System.arraycopy(readBuf, lineStart, readBuf, 0, leftoverLen);
             }
             
-            // FIX: Procesar la última línea si el archivo no termina en \n
             if (leftoverLen > 0) {
                 createTask(readBuf, 0, leftoverLen);
                 totalLinesRouted++;
@@ -109,9 +104,6 @@ public class PartitionDispatcher {
         }
     }
 
-    /**
-     * enqueueTask(): Producción de datos para el buffer compartido (Figura 3.16).
-     */
     private void enqueueTask(int slot, byte[] buf) throws InterruptedException {
         workerQueues[slot].put(buf);
     }

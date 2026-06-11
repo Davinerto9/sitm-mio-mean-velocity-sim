@@ -93,45 +93,48 @@ public class VizScanner implements Runnable {
     }
 
     private GeoPoint parseLine(byte[] b, int len, Map<Integer, GeoPoint> lastKept) {
-        int c4=-1,c5=-1,c6=-1,c7=-1,c8=-1,c10=-1,c11=-1;
-        int count = 0;
-        for (int i = 0; i < len; i++) {
-            if (b[i] == ',') {
-                count++;
-                switch (count) {
-                    case 4:  c4  = i; break;
-                    case 5:  c5  = i; break;
-                    case 6:  c6  = i; break;
-                    case 7:  c7  = i; break;
-                    case 8:  c8  = i; break;
-                    case 10: c10 = i; break;
-                    case 11: c11 = i; break;
-                }
-            }
+        // Encontrar las posiciones de las comas para extraer columnas
+        int[] commaPos = new int[15];
+        int commaCount = 0;
+        for (int i = 0; i < len && commaCount < 15; i++) {
+            if (b[i] == ',') commaPos[commaCount++] = i;
         }
-        if (count < 11 || c4<0 || c5<0 || c7<0 || c8<0 || c10<0 || c11<0) return null;
+        
+        if (commaCount < 11) return null;
 
         try {
-            int lId = 0;
-            for (int i = c7+1; i < c8; i++) lId = lId*10 + (b[i]-48);
+            // Col 7: lineId (puede tener comillas)
+            int c7Start = commaPos[6] + 1;
+            int c7End = commaPos[7];
+            int lId = parseMaybeQuotedInt(b, c7Start, c7End);
             if (lId != lineId) return null;
 
-            long ts = ByteEfficientParser.parseTimestampEpoch(b, c10+1);
+            // Col 10: timestamp (formato yyyy-MM-dd HH:mm:ss)
+            int c10Start = commaPos[9] + 1;
+            long ts = ByteEfficientParser.parseTimestampEpoch(b, c10Start);
             if (fromTs > 0 && ts < fromTs) return null;
             if (toTs   > 0 && ts > toTs)   return null;
 
-            long latR = 0; for (int i = c4+1; i < c5; i++) latR = latR*10 + (b[i]-48);
-            long lonR = 0; for (int i = c5+1; i < c6; i++) lonR = lonR*10 + (b[i]-48);
+            // Col 4 y 5: Latitud y Longitud (formato escalado long)
+            int c4Start = commaPos[3] + 1;
+            int c4End = commaPos[4];
+            int c5Start = commaPos[4] + 1;
+            int c5End = commaPos[5];
+            
+            long latR = parseMaybeQuotedLong(b, c4Start, c4End);
+            long lonR = parseMaybeQuotedLong(b, c5Start, c5End);
+
+            if (latR == -1 || lonR == -1) return null;
 
             double lat = latR * GeoConstants.INV_COORD_SCALE;
             double lon = lonR * GeoConstants.INV_COORD_SCALE;
 
             if (lat < LAT_MIN || lat > LAT_MAX || lon < LON_MIN || lon > LON_MAX) return null;
 
-            int bId = 0; for (int i = c11+1; i < len; i++) {
-                byte v = b[i];
-                if (v >= '0' && v <= '9') bId = bId*10 + (v-48);
-            }
+            // Col 11: busId
+            int c11Start = commaPos[10] + 1;
+            int c11End = (commaCount > 11) ? commaPos[11] : len;
+            int bId = parseMaybeQuotedInt(b, c11Start, c11End);
 
             GeoPoint prev = lastKept.get(bId);
             if (prev != null) {
@@ -139,8 +142,10 @@ public class VizScanner implements Runnable {
                 double dy    = (lat - prev.lat) * GeoConstants.LAT_TO_M;
                 double dx    = (lon - prev.lon) * GeoConstants.LON_TO_M;
                 double dist  = Math.sqrt(dy*dy + dx*dx);
-                if (dtMs < MIN_DT_MS && dist < 20.0) return null;          // muy cerca
-                if (dtMs > 0 && dist / (dtMs * 0.001f) > MAX_SPEED_MS) return null; // outlier
+                // Si es el mismo punto o muy cercano en el tiempo, descartar duplicados
+                if (dtMs < 1000 && dist < 5.0) return null;
+                // Si la velocidad es absurda (> 150 km/h), descartar outlier
+                if (dtMs > 0 && (dist / (dtMs * 0.001)) > (150.0 / 3.6)) return null;
             }
 
             return new GeoPoint(ts, lat, lon, bId);
@@ -148,6 +153,32 @@ public class VizScanner implements Runnable {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    private int parseMaybeQuotedInt(byte[] b, int s, int e) {
+        int val = 0;
+        boolean found = false;
+        for (int i = s; i < e; i++) {
+            byte v = b[i];
+            if (v >= '0' && v <= '9') {
+                val = val * 10 + (v - '0');
+                found = true;
+            } else if (v == '"' && found) break;
+        }
+        return found ? val : -1;
+    }
+
+    private long parseMaybeQuotedLong(byte[] b, int s, int e) {
+        long val = 0;
+        boolean found = false;
+        for (int i = s; i < e; i++) {
+            byte v = b[i];
+            if (v >= '0' && v <= '9') {
+                val = val * 10 + (v - '0');
+                found = true;
+            } else if (v == '"' && found) break;
+        }
+        return found ? val : -1;
     }
 
     private void enqueue(List<GeoPoint> pts, int seq) {

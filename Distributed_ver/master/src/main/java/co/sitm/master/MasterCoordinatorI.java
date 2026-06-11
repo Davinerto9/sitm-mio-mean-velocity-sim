@@ -21,6 +21,16 @@ public class MasterCoordinatorI implements MasterCoordinator {
     private final PartitionDispatcher dispatcher;
     
     private final Map<String, Map<String, RouteMonthStats>> finalResults = new ConcurrentHashMap<>();
+    private final Map<String, RouteMonthStats> aggregatedResults = new TreeMap<>();
+    private final Map<Integer, RouteMonthStats> globalResults = new TreeMap<>();
+    private final Set<String> allMonths = new TreeSet<>();
+    private volatile boolean processingComplete = false;
+
+    public Map<String, RouteMonthStats> getAggregatedResults() { return aggregatedResults; }
+    public Map<Integer, RouteMonthStats> getGlobalResults() { return globalResults; }
+    public Map<Integer, String> getRouteNames() { return routeNames; }
+    public boolean isProcessingComplete() { return processingComplete; }
+
     private final Set<Integer> finishedWorkerIndices = ConcurrentHashMap.newKeySet();
     private final Set<Integer> registeredIndices = ConcurrentHashMap.newKeySet();
     private volatile TrajectoryQueueServant vizQueue = null;
@@ -87,9 +97,6 @@ public class MasterCoordinatorI implements MasterCoordinator {
         } catch (Exception e) { return ReliableSignaling.EOF_SIGNAL; }
     }
 
-    /**
-     * dequeueTask(): Consumo de datos desde el buffer compartido por parte de los Workers (Figura 3.16).
-     */
     private byte[] dequeueTask(int workerIndex) {
         return workerQueues[workerIndex].poll();
     }
@@ -119,11 +126,32 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
         if (finishedWorkerIndices.size() == numWorkers) {
             new Thread(() -> {
+                consolidateResults();
                 printFinalReport();
-                System.out.println("[Master] Shutdown in 5 seconds...");
-                try { Thread.sleep(5000); } catch (Exception ignored) {}
-                System.exit(0);
+                this.processingComplete = true;
+                System.out.println("\n[Master] >>> TODOS LOS TRABAJADORES TERMINARON <<<");
+                System.out.println("[Master] Puede usar la CLI para consultas.");
             }).start();
+        }
+    }
+
+    private void consolidateResults() {
+        for (Map<String, RouteMonthStats> m : finalResults.values()) {
+            m.forEach((k, v) -> {
+                aggregatedResults.merge(k, new RouteMonthStats(v.sumSpeed, v.count), (a, b) -> {
+                    a.sumSpeed += b.sumSpeed;
+                    a.count += b.count;
+                    return a;
+                });
+                String[] p = k.split("_");
+                int id = Integer.parseInt(p[0]);
+                allMonths.add(p[1]);
+                globalResults.merge(id, new RouteMonthStats(v.sumSpeed, v.count), (a, b) -> {
+                    a.sumSpeed += b.sumSpeed;
+                    a.count += b.count;
+                    return a;
+                });
+            });
         }
     }
 
@@ -148,40 +176,65 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
     private void printFinalReport() {
         long duration = System.currentTimeMillis() - startTime;
-        String resultsPath = System.getProperty("user.home") + "/data/results";
+        String resultsPath = "outputs";
         new File(resultsPath).mkdirs();
 
         System.out.println("\n   RESULTADOS FINALES (DISTRIBUIDO) - Tiempo: " + duration + " ms");
-        Map<String, RouteMonthStats> aggregated = new TreeMap<>();
         long totalSegmentsProcessed = 0;
-        for (Map<String, RouteMonthStats> m : finalResults.values()) {
-            m.forEach((k, v) -> aggregated.merge(k, v, (a, b) -> { a.sumSpeed += b.sumSpeed; a.count += b.count; return a; }));
-        }
-        for (RouteMonthStats s : aggregated.values()) totalSegmentsProcessed += s.count;
+        for (RouteMonthStats s : aggregatedResults.values()) totalSegmentsProcessed += s.count;
 
-        try (PrintWriter pwMonth = new PrintWriter(new FileWriter(resultsPath + "/sitm_route_month.csv"));
-             PrintWriter pwGlobal = new PrintWriter(new FileWriter(resultsPath + "/sitm_route_global.csv"))) {
+        try (PrintWriter pwMonth = new PrintWriter(new FileWriter(resultsPath + "/velocidad_mensual_rutas.csv"));
+             PrintWriter pwGlobal = new PrintWriter(new FileWriter(resultsPath + "/velocidad_global_rutas.csv"))) {
             
-            pwMonth.println("lineId,RouteName,Month,AvgSpeedKmh,Segments");
-            pwGlobal.println("lineId,RouteName,GlobalAvgSpeedKmh,TotalSegments");
+            pwMonth.println("lineId,shortName,mes,velocidad_kmh,segmentos");
+            pwGlobal.println("lineId,shortName,velocidad_kmh,segmentos");
 
-            Map<Integer, RouteMonthStats> global = new TreeMap<>();
-            aggregated.forEach((key, stats) -> {
+            aggregatedResults.forEach((key, stats) -> {
                 String[] p = key.split("_");
                 int id = Integer.parseInt(p[0]);
-                String name = routeNames.getOrDefault(id, "N/A");
-                double avg = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) : 0.0;
+                String name = routeNames.getOrDefault(id, "ID " + id);
+                double avg = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) * 3.6 : 0.0;
                 pwMonth.printf("%d,%s,%s,%.4f,%d%n", id, name, p[1], avg, stats.count);
-                global.merge(id, new RouteMonthStats(stats.sumSpeed, stats.count), (a, b) -> { a.sumSpeed += b.sumSpeed; a.count += b.count; return a; });
             });
 
-            global.forEach((id, stats) -> {
-                String name = routeNames.getOrDefault(id, "N/A");
-                double avgGlobal = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) : 0.0;
+            globalResults.forEach((id, stats) -> {
+                String name = routeNames.getOrDefault(id, "ID " + id);
+                double avgGlobal = (stats.count > 0) ? (stats.sumSpeed / (double) stats.count) * 3.6 : 0.0;
                 pwGlobal.printf("%d,%s,%.4f,%d%n", id, name, avgGlobal, stats.count);
             });
+            
+            exportMatrixCSV(resultsPath);
+
             System.out.println("   TOTAL SEGMENTOS VALIDOS: " + String.format("%,d", totalSegmentsProcessed));
             System.out.println("   EXPORTACION EXITOSA: " + resultsPath);
         } catch (IOException e) { e.printStackTrace(); }
     }
+
+    private void exportMatrixCSV(String resultsPath) throws IOException {
+        List<String> sortedMonths = new ArrayList<>(allMonths);
+        try (PrintWriter pw = new PrintWriter(new FileWriter(resultsPath + "/matriz_velocidad_rutas_meses.csv"))) {
+            pw.print("lineId,shortName");
+            for (String month : sortedMonths) pw.print("," + month);
+            pw.println();
+
+            List<Integer> ids = new ArrayList<>(globalResults.keySet());
+            Collections.sort(ids);
+            for (Integer id : ids) {
+                String name = routeNames.getOrDefault(id, "ID " + id);
+                pw.print(id + "," + name);
+                for (String month : sortedMonths) {
+                    RouteMonthStats val = aggregatedResults.get(id + "_" + month);
+                    if (val != null) {
+                        double avg = (val.count > 0) ? (val.sumSpeed / (double) val.count) * 3.6 : 0.0;
+                        pw.printf(",%.4f", avg);
+                    } else {
+                        pw.print(",");
+                    }
+                }
+                pw.println();
+            }
+        }
+        System.out.println("   MATRIZ GENERADA: " + resultsPath + "/matriz_velocidad_rutas_meses.csv");
+    }
+
 }

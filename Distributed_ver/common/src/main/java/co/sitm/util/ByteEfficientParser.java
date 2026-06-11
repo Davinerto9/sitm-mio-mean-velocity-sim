@@ -1,14 +1,7 @@
 package co.sitm.util;
 
-/**
- * Utilidad de ultra-alto rendimiento para el motor distribuido.
- */
 public final class ByteEfficientParser {
 
-    /**
-     * Parsea un timestamp "YYYY-MM-DD HH:MM:SS" a milisegundos epoch UTC.
-     * OPTIMIZACIÓN EXTREMA: Cero creación de objetos. Puro cálculo matemático.
-     */
     public static long parseTimestampEpoch(byte[] b, int s) {
         int year = (b[s]-48)*1000 + (b[s+1]-48)*100 + (b[s+2]-48)*10 + (b[s+3]-48);
         int mon  = (b[s+5]-48)*10  + (b[s+6]-48);

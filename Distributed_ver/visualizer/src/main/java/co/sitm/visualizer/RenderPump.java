@@ -11,24 +11,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
 
-/**
- * «component» RenderPump  —  Estación del operador CCO
- *
- * Responsabilidad única: leer el modelo de QueryState cada 300 ms y
- * proyectar los cambios al mapa Leaflet (map.html) mediante
- * Platform.runLater() → webEngine.executeScript().
- *
- * Clave para NF-03 — «la interfaz nunca se congela»:
- *  - Corre en un Timer Swing de 300 ms; no bloquea el EDT.
- *  - La escritura al WebView ocurre en el hilo JavaFX vía Platform.runLater.
- *  - Aplica un tope de MAX_POINTS_PER_POLYLINE puntos por polilínea
- *    con stride para que el DOM de Leaflet no crezca sin límite.
- *  - Los lotes de los workers llegan en orden arbitrario; el pump
- *    reordena por timestamp antes de dibujar.
- *
- * Separación con ConsumerThread:
- *  El pump NUNCA hace dequeue() ni toca Ice. Solo lee el modelo.
- */
+
 public class RenderPump {
 
     static final int MAX_POINTS_PER_POLYLINE = 4000;
@@ -56,7 +39,6 @@ public class RenderPump {
         if (timer != null) timer.stop();
     }
 
-    // ── lógica del tick ───────────────────────────────────────────────────
 
     private void tick() {
         if (webEngine == null) return;
@@ -68,7 +50,6 @@ public class RenderPump {
         for (QueryState qs : activeQueries.values()) {
             if (!qs.done) allDone = false;
 
-            // Leer modelo de forma atómica
             boolean redraw;
             List<QueryState.DataPoint> best = null;
             synchronized (qs) {
@@ -121,8 +102,6 @@ public class RenderPump {
             onAllDone.run();
         }
     }
-
-    // ── utilidad privada ──────────────────────────────────────────────────
 
     /** Igual que la versión monolítica: dibujar el recorrido del bus con más puntos. */
     private List<QueryState.DataPoint> bestBusPoints(QueryState qs) {
