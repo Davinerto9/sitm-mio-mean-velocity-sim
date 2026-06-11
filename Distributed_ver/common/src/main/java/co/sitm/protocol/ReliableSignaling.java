@@ -1,16 +1,18 @@
 package co.sitm.protocol;
 
 /**
- * Mecanismo de Reliable Messaging.
+ * Mecanismo de Reliable Messaging (Figura — Reliable Messaging).
  * Define las señales de control para la coordinación asíncrona entre 
  * Producers y Consumers (Figura 3.16).
  */
 public final class ReliableSignaling {
     
-    // Señal de espera (Master busy / Queue empty)
+    // Señal de espera (Master busy / Queue empty). 
+    // Representa el 'Wait/Retry' del diagrama de Reliable Messaging.
     public static final byte[] MASTER_BUSY_SIGNAL = { 0x01 };
     
-    // Señal de terminación de flujo (EOF)
+    // Señal de terminación de flujo (EOF).
+    // Garantiza el cierre ordenado del canal.
     public static final byte[] EOF_SIGNAL = new byte[0];
     
     // Tamaño de mensaje garantizado para evitar overhead de procesamiento excesivo

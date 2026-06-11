@@ -7,7 +7,6 @@ import com.zeroc.Ice.Current;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 
 public class MasterCoordinatorI implements MasterCoordinator {
@@ -21,7 +20,7 @@ public class MasterCoordinatorI implements MasterCoordinator {
     private final PartitionDispatcher dispatcher;
     
     private final Map<String, Map<String, RouteMonthStats>> finalResults = new ConcurrentHashMap<>();
-    private final AtomicInteger workersFinished = new AtomicInteger(0);
+    private final Set<Integer> finishedWorkerIndices = ConcurrentHashMap.newKeySet();
     private final Set<Integer> registeredIndices = ConcurrentHashMap.newKeySet();
     
     private static final ThreadLocal<Deflater> DEFLATERS = ThreadLocal.withInitial(() -> new Deflater(1));
@@ -94,6 +93,10 @@ public class MasterCoordinatorI implements MasterCoordinator {
 
     @Override
     public int[] registerWorker(String workerId, int workerIndex, Current current) {
+        if (workerIndex < 0 || workerIndex >= numWorkers) {
+            System.err.println("[Master] REJECTED connection from " + workerId + " (Invalid Index: " + workerIndex + ")");
+            throw new IllegalArgumentException("Invalid workerIndex: " + workerIndex + ". Must be < " + numWorkers);
+        }
         registeredIndices.add(workerIndex);
         System.out.println("[Master] Worker connected: " + workerId + " (" + registeredIndices.size() + "/" + numWorkers + ")");
         return activeRoutes.stream().mapToInt(i -> i).toArray();
@@ -102,7 +105,16 @@ public class MasterCoordinatorI implements MasterCoordinator {
     @Override
     public void addPartialResult(String workerId, Map<String, RouteMonthStats> results, Current current) {
         finalResults.put(workerId, results);
-        if (workersFinished.incrementAndGet() == numWorkers) {
+        
+        try {
+            int workerIndex = Integer.parseInt(workerId.split("-")[1]);
+            finishedWorkerIndices.add(workerIndex);
+            System.out.println("[Master] Result received from " + workerId + " (" + finishedWorkerIndices.size() + "/" + numWorkers + " finished)");
+        } catch (Exception e) {
+            System.err.println("[Master] Error tracking worker index from " + workerId);
+        }
+
+        if (finishedWorkerIndices.size() == numWorkers) {
             new Thread(() -> {
                 printFinalReport();
                 System.out.println("[Master] Shutdown in 5 seconds...");
