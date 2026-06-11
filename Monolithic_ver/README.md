@@ -71,26 +71,46 @@ El programa optimiza la memoria acumulando totales en lugar de guardar cada velo
 
 ---
 
-## 4. Estructura de Salida y Casos Especiales
+## 4. Estructura de Salida y Herramientas de Consulta
 
-El sistema genera dos reportes en la carpeta `outputs/`:
+El sistema genera reportes detallados y ofrece una interfaz interactiva para el análisis de datos.
+
+### 4.1. Archivos Generados (`outputs/`)
+Al finalizar el procesamiento, se crean o actualizan los siguientes archivos:
 *   `velocidad_global_rutas.csv`: Un único promedio histórico por ruta.
-*   `velocidad_mensual_rutas.csv`: Promedios desglosados por mes (ej. `2019-05`).
+*   `velocidad_mensual_rutas.csv`: Promedios desglosados por mes en formato de lista larga.
+*   **`matriz_velocidad_rutas_meses.csv`**: Una matriz donde las filas son rutas y las columnas son meses, ideal para análisis comparativos en Excel o herramientas BI.
 
-**Tratamiento de Rutas**:
-*   **Ruta -1**: Es tratada como una ruta **válida** y aparecerá en los informes.
-*   **Rutas sin Nombre**: Si una ruta no figura en el archivo maestro opcional, aparecerá como `ID [número]`.
+### 4.2. Consulta Interactiva (CLI)
+Una vez generados los reportes, el programa inicia un modo de consulta en la terminal:
+1.  **Búsqueda por Nombre o ID**: Puede ingresar el nombre de la ruta (ej: `T31`) o su ID numérico.
+2.  **Velocidad Global**: El sistema mostrará el promedio histórico de la ruta seleccionada.
+3.  **Desglose Mensual**: 
+    *   Escriba `todos` para ver el promedio de cada mes procesado.
+    *   Escriba un mes específico (ej: `2019-05`) para obtener el dato puntual.
+4.  **Salir**: Escriba `salir` para cerrar el programa.
 
 ---
 
 ## 5. Ejecución
 
-### Compilación
+El proyecto utiliza **Gradle** para la gestión de dependencias y ejecución.
+
+### Compilación y Construcción
 ```powershell
-javac -d bin/main -sourcepath src/main/java src/main/java/co/sitm/Main.java
+./gradlew build
 ```
 
-### Ejecución
+### Ejecución Directa
+Pase las rutas de los archivos CSV como argumentos:
 ```powershell
-java -cp bin/main co.sitm.Main "<ruta_datagramas.csv>" "<ruta_rutas_activas.csv>"
+./gradlew run --args="'ruta/al/archivo/datagramas.csv' 'ruta/al/archivo/lineas.csv'"
+```
+
+> **Nota**: Asegúrese de usar comillas simples dentro de las comillas dobles si las rutas contienen espacios.
+
+### Ejecución con JAR (Shadow)
+Si prefiere usar el archivo ejecutable compilado:
+```powershell
+java -jar build/libs/Monolithic_ver-1.0-SNAPSHOT-all.jar "ruta/datagramas.csv" "ruta/lineas.csv"
 ```
