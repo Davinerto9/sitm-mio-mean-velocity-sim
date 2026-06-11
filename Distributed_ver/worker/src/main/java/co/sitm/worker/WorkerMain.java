@@ -34,9 +34,6 @@ public class WorkerMain {
             AtomicLong totalBytes = new AtomicLong(0);
             AtomicLong totalLines = new AtomicLong(0);
             
-            // FIX CRÍTICO: En una arquitectura "Separable Dependencies", el Worker DEBE tener 1 solo hilo 
-            // de cómputo para evitar la fragmentación del estado del SortBuffer.
-            // Para escalar en multinúcleo, lanzar múltiples instancias de este proceso Worker.
             int numThreads = 1;
 
             List<WorkerTask> tasks = new ArrayList<>(numThreads);
@@ -89,17 +86,13 @@ public class WorkerMain {
             // Inyectar EOF a los hilos de cómputo
             for (int i = 0; i < numThreads; i++) chunkQueue.put(ReliableSignaling.EOF_SIGNAL);
             
-            // Esperar a que el cómputo termine
             for (Thread t : threads) t.join();
 
-            // LOG FINAL (No-Daemon): Garantiza que el usuario vea el conteo real al 100%
             System.out.printf("[%s] >>> TOTAL FINAL PROCESADO: %,d líneas <<<%n", workerId, totalLines.get());
 
-            // Enviar resultados
             master.addPartialResult(workerId, ResultAggregator.aggregate(tasks));
             System.out.println("[" + workerId + "] RESULTADOS ENVIADOS. CERRANDO...");
             
-            // Cierre ordenado
             System.exit(0);
 
         } catch (java.lang.Exception e) { e.printStackTrace(); }

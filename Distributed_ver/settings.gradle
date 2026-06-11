@@ -2,6 +2,6 @@ rootProject.name = 'Distributed_ver'
 
 include 'common'
 include 'ice-generated'
-include 'presplit'
 include 'worker'
 include 'master'
+include 'visualizer'

@@ -17,6 +17,10 @@ subprojects {
         targetCompatibility = JavaVersion.VERSION_11
     }
 
+    tasks.withType(JavaCompile) {
+        options.encoding = 'UTF-8'
+    }
+
     dependencies {
         implementation 'com.zeroc:ice:3.7.10'
     }

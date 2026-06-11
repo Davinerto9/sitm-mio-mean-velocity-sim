@@ -1,9 +1,5 @@
 package co.sitm.util;
 
-/**
- * SortBuffer de Memoria Plana (Flat Memory).
- * Un solo bloque de memoria contigua para máxima afinidad de caché.
- */
 public final class SortBuffer {
 
     private static final int THRESHOLD = 64; 
