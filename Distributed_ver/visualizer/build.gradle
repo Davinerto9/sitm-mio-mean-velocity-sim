@@ -1,0 +1,25 @@
+plugins {
+    id 'org.openjfx.javafxplugin' version '0.0.14'
+}
+
+dependencies {
+    implementation project(':common')
+    implementation project(':ice-generated')
+}
+
+javafx {
+    version = '17.0.8'
+    modules = ['javafx.web', 'javafx.swing']
+}
+
+jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes(
+            "Main-Class": "Main"
+        )
+    }
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+}

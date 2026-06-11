@@ -1,0 +1,14 @@
+<state>
+  <timestamp value='1781156030262' />
+  <sourceSet name='default'>
+    <source name='D:\FP RING\sitm-mio\RING supremo\sitm-mio-mean-velocity-sim\Distributed_ver\slice\Cluster.ice'>
+      <file name='D:\FP RING\sitm-mio\RING supremo\sitm-mio-mean-velocity-sim\Distributed_ver\ice-generated\build\generated-src\MIO\RouteMonthStats.java' />
+      <file name='D:\FP RING\sitm-mio\RING supremo\sitm-mio-mean-velocity-sim\Distributed_ver\ice-generated\build\generated-src\MIO\MasterCoordinator.java' />
+      <file name='D:\FP RING\sitm-mio\RING supremo\sitm-mio-mean-velocity-sim\Distributed_ver\ice-generated\build\generated-src\MIO\PartialResultsHelper.java' />
+      <file name='D:\FP RING\sitm-mio\RING supremo\sitm-mio-mean-velocity-sim\Distributed_ver\ice-generated\build\generated-src\MIO\MasterCoordinatorPrx.java' />
+      <file name='D:\FP RING\sitm-mio\RING supremo\sitm-mio-mean-velocity-sim\Distributed_ver\ice-generated\build\generated-src\MIO\_MasterCoordinatorPrxI.java' />
+    </source>
+    <arg value='C:\Program Files\ZeroC\Ice-3.7.10\\bin\slice2java.exe' />
+    <arg value='-IC:\Program Files\ZeroC\Ice-3.7.10\\slice' />
+  </sourceSet>
+</state>

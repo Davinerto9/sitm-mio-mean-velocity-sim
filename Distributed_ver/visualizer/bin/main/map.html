@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>SITM-MIO Full Map</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        #map { height: 100vh; width: 100vw; background: #f0f0f0; }
+
+        .overlay {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            z-index: 1000;
+            background: rgba(255, 255, 255, 0.92);
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+            width: 260px;
+        }
+
+        .bus-marker {
+            width: 30px;
+            height: 30px;
+            background-color: #007bff;
+            border: 2px solid #fff;
+            border-radius: 50%;
+            color: white;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 10px;
+            font-weight: bold;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+            transition: transform 0.2s ease-out, background-color 0.3s;
+        }
+
+        .bus-marker.selected {
+            background-color: #e74c3c;
+            border-color: #f1c40f;
+            z-index: 1000 !important;
+            transform: scale(1.2);
+        }
+
+        .info-panel { margin-top: 10px; font-size: 14px; }
+        .info-panel b { color: #2c3e50; }
+        #load-stats { font-size: 13px; line-height: 1.6; }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <div class="overlay">
+        <h3>SITM-MIO Recorridos</h3>
+        <div class="info-panel" id="stats">
+            <b>Carga distribuida:</b><br>
+            <div id="load-stats">Sin consultas activas</div>
+            <hr>
+            <b>Tiempo:</b> <span id="clock">00:00:00</span><br>
+            <b>Buses activos:</b> <span id="bus-count">0</span><br>
+            <hr>
+            <div id="selected-info">Seleccione un bus para ver detalles</div>
+        </div>
+    </div>
+
+    <script>
+        var map = L.map('map', {
+            zoomControl: true,
+            preferCanvas: true,
+            wheelDebounceTime: 150
+        }).setView([3.42, -76.52], 13);
+
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(map);
+
+        var markers = {};
+        var selectedId = null;
+        var followMode = false;
+        var selectedLine = null;
+        var routeLines = {};   // queryId -> polyline (una por consulta distribuida)
+
+        // ---- Renderizado progresivo alimentado por el render pump del cliente ----
+
+        function setRouteTrajectory(queryId, points, color, label, fit) {
+            if (routeLines[queryId]) {
+                routeLines[queryId].setLatLngs(points);
+            } else {
+                routeLines[queryId] = L.polyline(points, {
+                    color: color, weight: 4, opacity: 0.75
+                }).addTo(map).bindPopup("<b>Ruta:</b> " + label);
+            }
+            if (fit && points.length > 1) {
+                map.fitBounds(routeLines[queryId].getBounds(), { padding: [40, 40] });
+            }
+        }
+
+        function clearRoutes() {
+            for (var k in routeLines) map.removeLayer(routeLines[k]);
+            routeLines = {};
+            if (selectedLine) { map.removeLayer(selectedLine); selectedLine = null; }
+            document.getElementById('load-stats').innerHTML = "Sin consultas activas";
+        }
+
+        function setLoadStats(html) {
+            document.getElementById('load-stats').innerHTML = html;
+        }
+
+        // ---- Reproducción de buses (igual que la versión monolítica) ----
+
+        function updateBus(busId, lat, lng, lineName, time, isSelected, speed) {
+            var pos = [lat, lng];
+            if (markers[busId]) {
+                var m = markers[busId];
+                m.setLatLng(pos);
+                if (isSelected !== m._isSelected) {
+                    m._isSelected = isSelected;
+                    var div = m.getElement();
+                    if (div) {
+                        var inner = div.querySelector('.bus-marker');
+                        if (inner) {
+                            if (isSelected) inner.classList.add('selected');
+                            else inner.classList.remove('selected');
+                        }
+                    }
+                }
+            } else {
+                var icon = L.divIcon({
+                    className: 'custom-div-icon',
+                    html: `<div class="bus-marker ${isSelected ? 'selected' : ''}" id="bus-${busId}">${lineName.substring(0,4)}</div>`,
+                    iconSize: [30, 30],
+                    iconAnchor: [15, 15]
+                });
+                var m = L.marker(pos, { icon: icon }).addTo(map);
+                m._isSelected = isSelected;
+                m.on('click', function() {
+                    window.location.href = "bus-select:" + busId;
+                });
+                markers[busId] = m;
+            }
+
+            if (isSelected) {
+                selectedId = busId;
+                document.getElementById('selected-info').innerHTML =
+                    `<b>Ruta:</b> ${lineName}<br><b>Bus:</b> ${busId}<br><b>Velocidad:</b> ${speed} km/h`;
+                if (followMode) map.panTo(pos);
+            }
+
+            document.getElementById('clock').innerText = time;
+            document.getElementById('bus-count').innerText = Object.keys(markers).length;
+        }
+
+        function drawStations(data) {
+            data.forEach(s => {
+                L.circleMarker([s.lat, s.lon], {
+                    radius: 6,
+                    fillColor: "#0066cc",
+                    color: "#fff",
+                    weight: 2,
+                    opacity: 1,
+                    fillOpacity: 0.8
+                }).addTo(map).bindPopup("<b>Estación:</b> " + s.name);
+            });
+        }
+
+        function setSelectedTrajectory(points) {
+            if (selectedLine) map.removeLayer(selectedLine);
+            if (points && points.length > 0) {
+                selectedLine = L.polyline(points, {
+                    color: '#2c3e50',
+                    weight: 3,
+                    opacity: 0.7,
+                    dashArray: '10, 10'
+                }).addTo(map);
+            }
+        }
+
+        function setFollow(val) { followMode = val; }
+        function focusBus(lat, lng) { map.setView([lat, lng], 16); }
+
+        function clearMap() {
+            for (var id in markers) map.removeLayer(markers[id]);
+            markers = {};
+            document.getElementById('bus-count').innerText = "0";
+            document.getElementById('selected-info').innerHTML = "Seleccione un bus para ver detalles";
+        }
+    </script>
+</body>
+</html>
