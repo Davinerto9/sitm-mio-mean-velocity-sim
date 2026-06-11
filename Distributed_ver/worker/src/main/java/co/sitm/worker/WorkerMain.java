@@ -33,7 +33,11 @@ public class WorkerMain {
             BlockingQueue<byte[]> chunkQueue = new ArrayBlockingQueue<>(2000);
             AtomicLong totalBytes = new AtomicLong(0);
             AtomicLong totalLines = new AtomicLong(0);
-            int numThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+            
+            // FIX CRÍTICO: En una arquitectura "Separable Dependencies", el Worker DEBE tener 1 solo hilo 
+            // de cómputo para evitar la fragmentación del estado del SortBuffer.
+            // Para escalar en multinúcleo, lanzar múltiples instancias de este proceso Worker.
+            int numThreads = 1;
 
             List<WorkerTask> tasks = new ArrayList<>(numThreads);
             List<Thread> threads = new ArrayList<>(numThreads);
